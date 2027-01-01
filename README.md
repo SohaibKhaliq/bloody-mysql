@@ -1,5 +1,7 @@
 # Bloody MySQL
 
+![Bloody MySQL](assets/banner.svg)
+
 [![Release](https://img.shields.io/github/v/release/SohaibKhaliq/bloody-mysql?label=release&color=1f6feb)](https://github.com/SohaibKhaliq/bloody-mysql/releases)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-1f6feb.svg)](LICENSE)
 [![Blood](https://img.shields.io/badge/Blood-0.0.28-b31b1b.svg)](https://blood.dev)
