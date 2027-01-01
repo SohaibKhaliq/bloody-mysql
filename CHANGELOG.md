@@ -1,9 +1,8 @@
 # Changelog
 
-## 0.1.0 — private pre-public
+## 0.1.0 — 2027-01-01
 
-First version, uploaded private for owner review. Licence TBD by owner
-before public release; all rights reserved meanwhile.
+First release. MIT licensed.
 
 - MySQL/MariaDB wire protocol client in Blood (`bloody_mysql` package):
   handshake, capability negotiation, connect attributes, charset/collation.

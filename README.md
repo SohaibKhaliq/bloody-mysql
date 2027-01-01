@@ -5,11 +5,9 @@ language, written in Blood. Display name **Bloody MySQL**; Blood package and
 namespace name **`bloody_mysql`** (Blood fetched-package names must match
 `[a-z][a-z0-9_]*`, so the display name cannot be the package name).
 
-Version **0.1.0**, private pre-public release for owner review. Toolchain
-pinned to Blood `0.0.28` in `workspace.blood`.
+Version **0.1.0**. Toolchain pinned to Blood `0.0.28` in
+`workspace.blood`.
 
-> **Licence: TBD by owner before public release. All rights reserved
-> meanwhile.** No licence has been chosen yet; do not redistribute.
 
 > **Security status:** Blood's cryptography and TLS are early pre-alpha and
 > unaudited. This package uses `std.crypto` SHA-1/SHA-256 for MySQL
@@ -203,3 +201,14 @@ Tests cover packet codec, length-encoded ints/strings, auth scramble
 known-answer vectors, handshake/OK/ERR/EOF/column parsing, URL parsing,
 charset ids, escaping, error mapping, text/binary row decoding, and a
 fake-wire-server connect/query/ping/quit exchange.
+
+## Licence
+
+MIT — see [LICENSE](LICENSE). Copyright (c) 2027 Sohaib Khaliq.
+
+## Trademark notice
+
+Bloody MySQL is an independent open-source package. It is not affiliated
+with, endorsed by, or sponsored by Oracle. MySQL is a trademark of Oracle
+and/or its affiliates; MariaDB is a trademark of MariaDB plc. The names are
+used here only to describe protocol compatibility.
