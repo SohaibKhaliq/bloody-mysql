@@ -1,5 +1,13 @@
 # Bloody MySQL
 
+[![Release](https://img.shields.io/github/v/release/SohaibKhaliq/bloody-mysql?label=release&color=1f6feb)](https://github.com/SohaibKhaliq/bloody-mysql/releases)
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-1f6feb.svg)](LICENSE)
+[![Blood](https://img.shields.io/badge/Blood-0.0.28-b31b1b.svg)](https://blood.dev)
+[![MySQL](https://img.shields.io/badge/MySQL-8.4.13%20verified-00758f.svg?logo=mysql&logoColor=white)](#verified-live)
+[![MariaDB](https://img.shields.io/badge/MariaDB-10.11.14%20verified-003545.svg?logo=mariadb&logoColor=white)](#verified-live)
+[![Tests](https://img.shields.io/badge/tests-20%2F20%20passing-2ea44f.svg)](#development)
+[![TLS](https://img.shields.io/badge/TLS-Require%20%7C%20VerifyFull-6f42c1.svg)](#security-notes)
+
 A MySQL / MariaDB wire-protocol client for the [Blood](https://blood.dev)
 language, written in Blood. Display name **Bloody MySQL**; Blood package and
 namespace name **`bloody_mysql`** (Blood fetched-package names must match
@@ -13,6 +21,30 @@ Version **0.1.0**. Toolchain pinned to Blood `0.0.28` in
 > unaudited. This package uses `std.crypto` SHA-1/SHA-256 for MySQL
 > authentication scrambles and `pkg/tls` + `pkg/tls/io` for optional TLS
 > upgrades. Do not use in production until that changes.
+
+## Contents
+
+- [What works in v0.1.0](#what-works-in-v010)
+- [Verified live](#verified-live)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [API tour](#api-tour)
+- [Security notes](#security-notes)
+- [Roadmap](#roadmap)
+- [Development](#development)
+- [Licence](#licence)
+
+## Highlights
+
+| Area | What you get |
+| --- | --- |
+| Protocol | MySQL/MariaDB wire protocol in pure Blood — handshake, capability negotiation, packet sequence verification |
+| Auth | `mysql_native_password`, `caching_sha2_password` (fast path + full-auth over TLS), auth switch |
+| Queries | Text protocol, multi-results, prepared statements with typed parameters and binary rows |
+| Transactions | Autocommit, begin/commit/rollback, savepoints |
+| TLS | Disable / Prefer / Require / VerifyFull with CA trust store |
+| Integration | `sql.Db` adapter (`Dialect.Mysql`), simple connection pool, `mysql://` URL config |
+| Safety | Fail-closed auth — no clear password over plain TCP, oversized packets rejected |
 
 ## What works in v0.1.0
 
@@ -69,19 +101,33 @@ full-auth over TLS, `mysql_native_password`, TLS `Require` and
 `examples/basic` suite (`ALL PASS`). Plus a fake-wire-server test and
 unit tests.
 
+## Verified live
+
+| Server | Auth | TLS | Result |
+| --- | --- | --- | --- |
+| MySQL 8.4.13 | `caching_sha2_password` fast path | — | PASS |
+| MySQL 8.4.13 | `caching_sha2_password` full-auth (cold cache) | Require + CA, `TLS_AES_128_GCM_SHA256` | PASS |
+| MySQL 8.4.13 | `caching_sha2_password` | VerifyFull (hostname + CA) | PASS |
+| MySQL 8.4.13 | `mysql_native_password` | — | PASS |
+| MySQL 8.4.13 | full `examples/basic` suite | — | ALL PASS |
+| MariaDB 10.11.14 | `mysql_native_password` | — | ALL PASS |
+
+Plus 20 unit/fake-wire-server tests: packet codec, length-encoded
+ints/strings, auth scramble known-answer vectors, handshake/OK/ERR/EOF/
+column parsing, URL parsing, charset ids, escaping, error mapping,
+text/binary row decoding.
+
 ## Install
-
-While private, use a path dependency (as `examples/basic` does):
-
-```blood
-Dep { name: "bloody_mysql", source: .Path { path: "../bloody-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
-```
-
-Once the owner makes the repo public and tags a release, the intended form
-is:
 
 ```sh
 blood pkg add github:SohaibKhaliq/bloody-mysql@v0.1.0
+```
+
+Or as a path dependency while developing against a local checkout (as
+`examples/basic` does):
+
+```blood
+Dep { name: "bloody_mysql", source: .Path { path: "../bloody-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
 ```
 
 Consumers must grant the caps above; the package itself depends on `sql`,
@@ -201,6 +247,12 @@ Tests cover packet codec, length-encoded ints/strings, auth scramble
 known-answer vectors, handshake/OK/ERR/EOF/column parsing, URL parsing,
 charset ids, escaping, error mapping, text/binary row decoding, and a
 fake-wire-server connect/query/ping/quit exchange.
+
+## Tags
+
+`blood` · `blood-lang` · `mysql` · `mariadb` · `mysql-driver` ·
+`mysql-client` · `wire-protocol` · `database` · `driver` ·
+`caching-sha2-password` · `prepared-statements` · `tls` · `open-source`
 
 ## Licence
 
