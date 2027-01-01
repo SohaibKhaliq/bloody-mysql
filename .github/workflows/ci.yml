@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: check / test / lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang curl ca-certificates git
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh -o /tmp/install.sh
+          sh /tmp/install.sh --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: blood check
+        run: blood check
+      - name: blood test
+        run: blood test bloody_mysql
+      - name: blood lint
+        run: blood lint
+
+  integration:
+    name: live MySQL 8.4 example
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci-root-password
+          MYSQL_DATABASE: bloody_test
+          MYSQL_USER: bloody
+          MYSQL_PASSWORD: ci-test-password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci-root-password"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools and MySQL client
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang curl ca-certificates git default-mysql-client
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh -o /tmp/install.sh
+          sh /tmp/install.sh --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Switch test user to mysql_native_password
+        run: |
+          mysql -h 127.0.0.1 -uroot -pci-root-password -e \
+            "ALTER USER 'bloody'@'%' IDENTIFIED WITH mysql_native_password BY 'ci-test-password'; FLUSH PRIVILEGES;"
+      - name: Run live example against MySQL 8.4
+        env:
+          BLOODY_MYSQL_URL: mysql://bloody:ci-test-password@127.0.0.1:3306/bloody_test?ssl-mode=disable
+        run: blood run basic.main

@@ -1,0 +1,35 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, what happened instead? Never paste real passwords or connection strings.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Bloody MySQL version, Blood toolchain version, server (MySQL/MariaDB + version), OS
+      placeholder: "bloody_mysql 0.1.0, Blood 0.0.28, MySQL 8.4.13, Ubuntu 24.04"
+    validations:
+      required: true
+  - type: dropdown
+    id: auth
+    attributes:
+      label: Auth plugin (if connection related)
+      options:
+        - caching_sha2_password
+        - mysql_native_password
+        - sha256_password
+        - mysql_clear_password
+        - Not connection related / unknown
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Smallest Blood snippet or steps that show the problem, with dummy credentials.
+      render: text
