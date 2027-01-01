@@ -20,8 +20,7 @@ before public release; all rights reserved meanwhile.
 - Simple single-owner connection pool.
 - `sql.Db` adapter (`Open` / `OpenWithRoots`, single-connection) with
   `Dialect.Mysql` and `Mysql.last_server_error` peer service.
-- PHP mapping inventory in `docs/php-mapping.md`: 413 items inventoried,
-  262 implemented, 106 planned, 45 N/A.
 - Verified: `blood check`, `blood test` (20 tests), `blood lint` clean;
-  live example against MariaDB 10.11.14. MySQL 8 / live TLS /
-  caching_sha2 live verification still owed.
+  live example against MariaDB 10.11.14, and on 1 Jan 2027 against
+  MySQL 8.4.13 (caching_sha2 fast-path + full-auth over TLS, native
+  password, TLS Require/VerifyFull with CA, prepared statements).

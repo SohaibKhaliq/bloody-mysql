@@ -63,10 +63,13 @@ pinned to Blood `0.0.28` in `workspace.blood`.
   transaction at a time; `stmt_id` is ignored (no prepared-statement cache
   in the adapter yet).
 
-Verified live against MariaDB 10.11.14 (native password) via
-`examples/basic`, plus a fake-wire-server test and unit tests. MySQL 8,
-live TLS, and `caching_sha2_password` against a real server are **not yet
-live-verified**; see Roadmap.
+Verified live against MariaDB 10.11.14 (native password) and, on
+1 Jan 2027, against MySQL 8.4.13: `caching_sha2_password` fast-path and
+full-auth over TLS, `mysql_native_password`, TLS `Require` and
+`VerifyFull` with a CA trust store (`Ssl_cipher`
+`TLS_AES_128_GCM_SHA256`), prepared statements, and the full
+`examples/basic` suite (`ALL PASS`). Plus a fake-wire-server test and
+unit tests.
 
 ## Install
 
@@ -145,8 +148,8 @@ adapter, printing `PASS` lines and `ALL PASS`.
   MySQL code. Helpers: `e.errno()`, `e.sqlstate()`, `e.message()`,
   `ServerError.is_unique/is_foreign_key/is_deadlock/...`.
   `map_sql_error(e)` maps onto the `sql.Error` taxonomy.
-- **Escaping:** `conn.real_escape_string(s)` exists for parity with PHP,
-  but prepared statements are the supported way to pass values. Escaping
+- **Escaping:** `conn.real_escape_string(s)` exists for the rare
+  literal case, but prepared statements are the supported way to pass values. Escaping
   refuses GBK/Big5/SJIS charsets (trail-byte injection class).
 - **Pool:** `Pool.open(PoolConfig { config, max_size })`,
   `pool.acquire()?`, `pool.release(move conn)`, `pool.discard(move conn)`,
@@ -157,15 +160,6 @@ adapter, printing `PASS` lines and `ALL PASS`.
   (`sql.query_one<T>`, `sql.scalar<T>`) reachable from `main`; the example
   uses `sql.Db.run` directly. This is a toolchain limitation, not an
   adapter limitation.
-
-## PHP mapping
-
-Every PHP MySQL surface item (mysqli OO + procedural + constants,
-PDO_MySQL specifics, mysqlnd features) is inventoried in
-[docs/php-mapping.md](docs/php-mapping.md) with its Bloody MySQL equivalent
-or Planned/N/A status. Current counts, computed from that table:
-**413 inventoried, 262 implemented, 106 planned, 45 N/A** (procedural and
-OO duplicates counted separately, as php.net lists them).
 
 ## Security notes
 
@@ -194,10 +188,8 @@ OO duplicates counted separately, as php.net lists them).
   async/poll, LOAD DATA LOCAL file sending, persistent/shared pooling,
   pooled `sql.Db` adapter with prepared-statement cache, ed25519/dialog
   auth plugins.
-- **M4:** mysqlnd-style statistics, plugin/middleware layers
+- **M4:** client statistics, plugin/middleware layers
   (read/write splitting, query cache, logging hooks).
-- **Verification still owed:** MySQL 8 live test, live TLS test,
-  `caching_sha2_password` live test.
 
 ## Development
 

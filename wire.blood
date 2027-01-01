@@ -131,13 +131,13 @@ pub const COM_SET_OPTION: u8 = 27u8
 pub const COM_STMT_FETCH: u8 = 28u8
 pub const COM_RESET_CONNECTION: u8 = 31u8
 
-/// Protocol version reported by this client (`mysqli::$protocol_version`).
+/// Protocol version reported by this client.
 pub const PROTOCOL_VERSION: u64 = 10u64
 
-/// Client library version string (`mysqli::$client_info`).
+/// Client library version string.
 pub const CLIENT_INFO: str = "Bloody MySQL 0.1.0 (Blood)"
 
-/// Client library version number (`mysqli::$client_version`).
+/// Client library version number.
 pub const CLIENT_VERSION: u64 = 100u64
 
 /// Largest payload of one physical packet before splitting.
@@ -652,7 +652,7 @@ pub fn parse_eof_packet(move payload: Vec<u8>) -> EofPacket fails { Error } {
 
 // ---- Column definitions ----
 
-/// One result-set column definition (PHP `mysqli_fetch_field` object).
+/// One result-set column definition.
 @derive(Eq, Show)
 pub struct Column {
     pub catalog: str = "",
@@ -757,13 +757,12 @@ pub fn xor_password_with_nonce(password: [u8], nonce: [u8]) -> Vec<u8> {
 // ---- Escaping ----
 
 /// Escape a string for inclusion in a quoted SQL literal, following
-/// `mysqli_real_escape_string` rules for UTF-8-safe charsets
+/// MySQL `real_escape_string` rules for UTF-8-safe charsets
 /// (NUL, LF, CR, backslash, quote, double-quote, Ctrl-Z).
 ///
-/// Prefer prepared statements; this exists for the rare literal case and
-/// for PHP-mapping completeness. Not safe for multibyte charsets where
-/// `0x5C` can be a trail byte (GBK/Big5/SJIS) — use prepared statements
-/// there, exactly as PHP's own documentation warns.
+/// Prefer prepared statements; this exists for the rare literal case.
+/// Not safe for multibyte charsets where `0x5C` can be a trail byte
+/// (GBK/Big5/SJIS) — use prepared statements there.
 pub fn escape_string(s: str) -> str {
     let out: str = ""
     for i in 0u64..s.len() {

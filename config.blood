@@ -1,8 +1,7 @@
 /// Connection configuration and `mysql://` URL parsing.
 namespace bloody_mysql
 
-/// TLS negotiation policy, mirroring PHP `MYSQLI_OPT_SSL_MODE` /
-/// PDO `PDO::MYSQL_ATTR_SSL_CA` style modes.
+/// TLS negotiation policy for the connection.
 ///
 /// `Prefer` upgrades when the server advertises `CLIENT_SSL` and fails the
 /// connection if the TLS handshake then fails (no silent downgrade after the
@@ -35,7 +34,7 @@ pub struct Config {
     pub password: str = "",
     /// Default database; empty means none selected at connect.
     pub database: str = "",
-    /// Connection character set name (PHP `mysqli::set_charset`).
+    /// Connection character set name.
     pub charset: str = "utf8mb4",
     /// Collation name; empty selects the charset's default collation.
     pub collation: str = "",

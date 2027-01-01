@@ -37,7 +37,7 @@ pub struct Time {
 ///
 /// Text-protocol rows decode into these variants by column type; binary rows
 /// decode exactly. `Decimal` keeps the exact server string (no `f64` loss),
-/// matching how PHP mysqli returns `DECIMAL` as string.
+/// preserving the exact decimal text the server sent.
 @derive(Eq, Show)
 pub enum Value {
     Null,

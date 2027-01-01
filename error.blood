@@ -2,8 +2,7 @@
 namespace bloody_mysql
 
 /// Fields decoded from a MySQL ERR packet: numeric error code, five-character
-/// SQLSTATE, and the server message. Mirrors PHP `mysqli_sql_exception`
-/// (`getCode()` / `getSqlState()` / `getMessage()`).
+/// SQLSTATE, and the server message.
 @derive(Eq, Show)
 pub struct ServerError {
     pub code: u16 = 0u16,
@@ -67,7 +66,7 @@ pub enum Error {
     PoolExhausted,
 }
 
-/// Numeric MySQL error code for `e` (PHP `mysqli::$errno`); `0` when the
+/// Numeric MySQL error code for `e`; `0` when the
 /// failure did not come from the server.
 pub fn Error.errno(e: Error) -> u16 {
     match e {
@@ -76,7 +75,7 @@ pub fn Error.errno(e: Error) -> u16 {
     }
 }
 
-/// SQLSTATE for `e` (PHP `mysqli::$sqlstate`); `"HY000"` for client errors.
+/// SQLSTATE for `e`; `"HY000"` for client errors.
 pub fn Error.sqlstate(e: Error) -> str {
     match e {
         Error.Server(srv) => srv.sqlstate.clone(),
@@ -84,7 +83,7 @@ pub fn Error.sqlstate(e: Error) -> str {
     }
 }
 
-/// Human-readable message for `e` (PHP `mysqli::$error`).
+/// Human-readable message for `e`.
 pub fn Error.message(e: Error) -> str {
     match e {
         Error.Config(m) => m.clone(),

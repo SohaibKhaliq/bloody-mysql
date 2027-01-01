@@ -1,8 +1,8 @@
 /// Buffered MySQL / MariaDB connection: handshake + auth, text and binary
 /// (prepared-statement) protocols, multi-results, transactions.
 ///
-/// Results are buffered in memory (like mysqli's default `MYSQLI_STORE_RESULT`);
-/// unbuffered streaming (`MYSQLI_USE_RESULT`) is planned. Any I/O, protocol,
+/// Results are buffered in memory (store-result style);
+/// unbuffered streaming is planned. Any I/O, protocol,
 /// or timeout failure marks the connection closed so a desynchronised socket
 /// is never reused; server ERR packets keep the connection usable.
 namespace bloody_mysql
@@ -26,8 +26,8 @@ pub fn Row.get_named(r: Row, columns: [Column], name: str) -> Option<Value> {
     Option.None
 }
 
-/// One buffered result set (or OK result) — PHP `mysqli_result` plus the
-/// connection-level counters mysqli exposes after a query.
+/// One buffered result set (or OK result) plus the connection-level
+/// counters the server reports after a query.
 @derive(Eq, Show)
 pub struct QueryResult {
     pub columns: Vec<Column> = [],
@@ -41,13 +41,13 @@ pub struct QueryResult {
     pub is_result_set: bool = false,
 }
 
-/// Number of buffered rows (PHP `mysqli_result::$num_rows`).
+/// Number of buffered rows.
 pub fn QueryResult.num_rows(r: QueryResult) -> u64 { r.rows.len() }
 
-/// Number of columns (PHP `mysqli_result::$field_count`).
+/// Number of columns.
 pub fn QueryResult.field_count(r: QueryResult) -> u64 { r.columns.len() }
 
-/// Rows as name/value pairs in column order (PHP `fetch_assoc` for all rows).
+/// Rows as name/value pairs in column order.
 pub fn QueryResult.fetch_assoc(r: QueryResult) -> Vec<Vec<(str, Value)>> {
     let out: Vec<Vec<(str, Value)>> = []
     for i in 0u64..r.rows.len() {
@@ -61,7 +61,7 @@ pub fn QueryResult.fetch_assoc(r: QueryResult) -> Vec<Vec<(str, Value)>> {
     out
 }
 
-/// First column named `name`, or `None` (PHP `fetch_field_direct` by name).
+/// First column named `name`, or `None`.
 pub fn QueryResult.column(r: QueryResult, name: str) -> Option<Column> {
     for i in 0u64..r.columns.len() {
         if r.columns[i].name == name {
@@ -71,7 +71,7 @@ pub fn QueryResult.column(r: QueryResult, name: str) -> Option<Column> {
     Option.None
 }
 
-/// A server-side prepared statement handle (PHP `mysqli_stmt`).
+/// A server-side prepared statement handle.
 /// Execute/close/reset it through the owning `Conn`.
 @derive(Eq, Show)
 pub struct Stmt {
@@ -81,7 +81,7 @@ pub struct Stmt {
     pub sql: str = "",
 }
 
-/// Character-set details (PHP `mysqli::get_charset` object, simplified).
+/// Character-set details.
 @derive(Eq, Show)
 pub struct CharsetInfo {
     pub charset: str = "",
@@ -89,7 +89,7 @@ pub struct CharsetInfo {
     pub id: u16 = 0u16,
 }
 
-/// One row of `SHOW WARNINGS` (PHP `mysqli_warning`).
+/// One row of `SHOW WARNINGS`.
 @derive(Eq, Show)
 pub struct Warning {
     pub level: str = "",
@@ -97,7 +97,7 @@ pub struct Warning {
     pub message: str = "",
 }
 
-// Transaction flags (PHP MYSQLI_TRANS_START_*).
+// Transaction start flags.
 pub const TRANS_START_READ_ONLY: u64 = 1u64
 pub const TRANS_START_READ_WRITE: u64 = 2u64
 pub const TRANS_START_WITH_CONSISTENT_SNAPSHOT: u64 = 4u64
@@ -1028,8 +1028,7 @@ priv fn run_text_query(
     read_all_results(mut c, false)?
 }
 
-/// Execute a text-protocol query and buffer the first result
-/// (PHP `mysqli::query`). Further results stay pending for `next_result`.
+/// Execute a text-protocol query and buffer the first result. Further results stay pending for `next_result`.
 pub fn Conn.query(
     mut c: Conn,
     sql: str,
@@ -1038,7 +1037,7 @@ pub fn Conn.query(
     stash_results(mut c, move results)?
 }
 
-/// Execute one or more `;`-separated statements (PHP `mysqli::multi_query`).
+/// Execute one or more `;`-separated statements.
 /// Returns the first result; walk the rest with `more_results`/`next_result`.
 /// Requires `Config.multi_statements` (default true).
 pub fn Conn.multi_query(
@@ -1052,11 +1051,10 @@ pub fn Conn.multi_query(
     c.query(sql)?
 }
 
-/// Whether more buffered results are pending (PHP `mysqli::more_results`).
+/// Whether more buffered results are pending.
 pub fn Conn.more_results(c: Conn) -> bool { !c.pending.is_empty() }
 
-/// Take the next buffered result, or `None` (PHP `mysqli::next_result` +
-/// `store_result` combined, since results are buffered eagerly).
+/// Take the next buffered result, or `None`.
 pub fn Conn.next_result(mut c: Conn) -> Option<QueryResult> {
     if c.pending.is_empty() { return Option.None }
     let first: QueryResult = c.pending[0].clone()
@@ -1091,7 +1089,7 @@ pub fn Conn.exec(
 }
 
 /// Execute with parameters via a prepared statement when `params` is
-/// non-empty, else as a text query (PHP `mysqli::execute_query`).
+/// non-empty, else as a text query.
 pub fn Conn.execute_query(
     mut c: Conn,
     sql: str,
@@ -1113,7 +1111,7 @@ pub fn Conn.execute_query(
 
 // ---- Prepared statements ----
 
-/// Prepare a server-side statement (PHP `mysqli::prepare`).
+/// Prepare a server-side statement.
 pub fn Conn.prepare(
     mut c: Conn,
     sql: str,
@@ -1172,8 +1170,7 @@ pub fn Conn.prepare(
     Stmt { id: stmt_id, param_count: num_params, columns: move columns, sql: sql.clone() }
 }
 
-/// Execute a prepared statement with typed parameters
-/// (PHP `mysqli_stmt::bind_param` + `execute` + buffered `get_result`).
+/// Execute a prepared statement with typed parameters.
 pub fn Conn.execute_stmt(
     mut c: Conn,
     stmt: Stmt,
@@ -1275,7 +1272,7 @@ priv fn push_param_value(mut out: std.bytes.Bytes, v: Value) {
     }
 }
 
-/// Close a prepared statement (PHP `mysqli_stmt::close`). No response is
+/// Close a prepared statement. No response is
 /// expected; failures only mark the connection closed.
 pub fn Conn.close_stmt(
     mut c: Conn,
@@ -1288,7 +1285,7 @@ pub fn Conn.close_stmt(
     send_command(mut c, payload.view_of()) ?? ()
 }
 
-/// Reset a prepared statement (PHP `mysqli_stmt::reset`).
+/// Reset a prepared statement.
 pub fn Conn.reset_stmt(
     mut c: Conn,
     stmt: Stmt,
@@ -1323,7 +1320,7 @@ priv fn expect_ok(mut c: Conn, move payload: Vec<u8>) fails { Error } {
 
 // ---- Session commands ----
 
-/// Ping the server (PHP `mysqli::ping`); reconnects are never implicit.
+/// Ping the server; reconnects are never implicit.
 pub fn Conn.ping(
     mut c: Conn,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
@@ -1332,7 +1329,7 @@ pub fn Conn.ping(
     expect_ok(mut c, move reply)?
 }
 
-/// Select the default database (PHP `mysqli::select_db`).
+/// Select the default database.
 pub fn Conn.select_db(
     mut c: Conn,
     db: str,
@@ -1346,7 +1343,7 @@ pub fn Conn.select_db(
     c.database = db.clone()
 }
 
-/// Set the connection character set (PHP `mysqli::set_charset`).
+/// Set the connection character set.
 pub fn Conn.set_charset(
     mut c: Conn,
     charset: str,
@@ -1359,7 +1356,7 @@ pub fn Conn.set_charset(
     c.collation = ""
 }
 
-/// Set charset + collation (PHP `SET NAMES ... COLLATE ...`).
+/// Set charset + collation.
 pub fn Conn.set_names(
     mut c: Conn,
     charset: str,
@@ -1384,8 +1381,7 @@ priv fn check_ident(s: str, label: str) fails { Error } {
     }
 }
 
-/// Escape a string literal for this connection's charset
-/// (PHP `mysqli::real_escape_string`). Prefer prepared statements.
+/// Escape a string literal for this connection's charset. Prefer prepared statements.
 /// Fails for charsets where backslash escaping is unsafe (GBK/Big5/SJIS).
 pub fn Conn.real_escape_string(c: Conn, s: str) -> str fails { Error } {
     if c.charset == "gbk" || c.charset == "big5" || c.charset == "sjis" {
@@ -1395,7 +1391,7 @@ pub fn Conn.real_escape_string(c: Conn, s: str) -> str fails { Error } {
     escape_string(s)
 }
 
-/// Server statistics string (PHP `mysqli::stat`).
+/// Server statistics string.
 pub fn Conn.stat(
     mut c: Conn,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
@@ -1409,7 +1405,7 @@ pub fn Conn.stat(
     lossy_str(reply.view_of())
 }
 
-/// Kill a server thread (PHP `mysqli::kill`).
+/// Kill a server thread.
 pub fn Conn.kill(
     mut c: Conn,
     process_id: u32,
@@ -1422,8 +1418,8 @@ pub fn Conn.kill(
     expect_ok(mut c, move reply)?
 }
 
-/// Refresh server caches/logs (PHP `mysqli::refresh`); `flags` is the
-/// `MYSQLI_REFRESH_*` bitmask byte.
+/// Refresh server caches/logs; `flags` is the
+/// `COM_REFRESH` bitmask byte.
 pub fn Conn.refresh(
     mut c: Conn,
     flags: u8,
@@ -1433,7 +1429,7 @@ pub fn Conn.refresh(
     expect_ok(mut c, move reply)?
 }
 
-/// Ask the server to dump debug info to its log (PHP `mysqli::dump_debug_info`).
+/// Ask the server to dump debug info to its log.
 pub fn Conn.dump_debug_info(
     mut c: Conn,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
@@ -1455,8 +1451,7 @@ pub fn Conn.reset_connection(
     c.autocommit_val = true
 }
 
-/// Column definitions for a table (PHP `mysqli::field_list` via
-/// COM_FIELD_LIST; `wildcard` may be empty).
+/// Column definitions for a table.
 pub fn Conn.field_list(
     mut c: Conn,
     table: str,
@@ -1486,7 +1481,7 @@ pub fn Conn.field_list(
     columns
 }
 
-/// Warnings from the last statement (PHP `mysqli::get_warnings`).
+/// Warnings from the last statement.
 pub fn Conn.get_warnings(
     mut c: Conn,
 ) -> Vec<Warning> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
@@ -1508,7 +1503,7 @@ pub fn Conn.get_warnings(
 
 // ---- Transactions ----
 
-/// Set autocommit mode (PHP `mysqli::autocommit`).
+/// Set autocommit mode.
 pub fn Conn.autocommit(
     mut c: Conn,
     on: bool,
@@ -1518,9 +1513,9 @@ pub fn Conn.autocommit(
     c.autocommit_val = on
 }
 
-/// Begin a transaction (PHP `mysqli::begin_transaction`).
+/// Begin a transaction.
 /// `flags` combines `TRANS_START_*`; `name` is an optional savepoint name
-/// created immediately after BEGIN (mysqli semantics).
+/// created immediately after BEGIN (MySQL semantics).
 pub fn Conn.begin_transaction(
     mut c: Conn,
     flags: u64,
@@ -1541,22 +1536,22 @@ pub fn Conn.begin_transaction(
     }
 }
 
-/// Commit (PHP `mysqli::commit`); optional savepoint `name` releases it
-/// after commit (mysqli semantics when flags/name are given).
+/// Commit; optional savepoint `name` releases it
+/// after commit (MySQL semantics when flags/name are given).
 pub fn Conn.commit(
     mut c: Conn,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     let _ = c.query("COMMIT")?
 }
 
-/// Roll back (PHP `mysqli::rollback`).
+/// Roll back.
 pub fn Conn.rollback(
     mut c: Conn,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     let _ = c.query("ROLLBACK")?
 }
 
-/// Create a savepoint (PHP `mysqli::savepoint`).
+/// Create a savepoint.
 pub fn Conn.savepoint(
     mut c: Conn,
     name: str,
@@ -1566,7 +1561,7 @@ pub fn Conn.savepoint(
     let _ = c.query(sql)?
 }
 
-/// Release a savepoint (PHP `mysqli::release_savepoint`).
+/// Release a savepoint.
 pub fn Conn.release_savepoint(
     mut c: Conn,
     name: str,
@@ -1591,7 +1586,7 @@ pub fn Conn.in_transaction(c: Conn) -> bool {
     c.status_flags & SERVER_STATUS_IN_TRANS != 0u16
 }
 
-// ---- Accessors (mysqli properties) ----
+// ---- Accessors (connection state) ----
 
 pub fn Conn.affected_rows(c: Conn) -> i64 { c.affected_rows_val }
 pub fn Conn.insert_id(c: Conn) -> u64 { c.insert_id_val }
@@ -1612,7 +1607,7 @@ pub fn Conn.status_flags(c: Conn) -> u16 { c.status_flags }
 pub fn Conn.capability_flags(c: Conn) -> u32 { c.caps }
 pub fn Conn.autocommit_mode(c: Conn) -> bool { c.autocommit_val }
 
-/// Numeric server version (PHP `mysqli::$server_version`):
+/// Numeric server version:
 /// `major*10000 + minor*100 + patch`, MariaDB `5.5.5-` prefix stripped.
 pub fn Conn.server_version(c: Conn) -> u64 { parse_server_version(c.server_version_str) }
 
@@ -1641,7 +1636,7 @@ priv fn parse_server_version(v: str) -> u64 {
     major * 10000u64 + minor * 100u64 + patch
 }
 
-/// Charset details for this connection (PHP `mysqli::get_charset`).
+/// Charset details for this connection.
 pub fn Conn.get_charset(c: Conn) -> CharsetInfo {
     CharsetInfo {
         charset: c.charset.clone(),
@@ -1654,7 +1649,7 @@ pub fn Conn.get_charset(c: Conn) -> CharsetInfo {
     }
 }
 
-/// Last server error as a one-element list (PHP `mysqli::$error_list`);
+/// Last server error as a one-element list;
 /// empty when the last operation succeeded.
 pub fn Conn.error_list(c: Conn) -> Vec<ServerError> {
     if c.errno_val == 0u16 { return [] }
@@ -1665,8 +1660,7 @@ pub fn Conn.error_list(c: Conn) -> Vec<ServerError> {
     }]
 }
 
-/// Send COM_QUIT (best effort) and close the transport
-/// (PHP `mysqli::close`).
+/// Send COM_QUIT (best effort) and close the transport.
 pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let Conn { transport, closed, .. } = move c
     if !closed {
