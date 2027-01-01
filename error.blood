@@ -1,0 +1,101 @@
+/// Structured MySQL server diagnostics (ERR packet) and the client error taxonomy.
+namespace bloody_mysql
+
+/// Fields decoded from a MySQL ERR packet: numeric error code, five-character
+/// SQLSTATE, and the server message. Mirrors PHP `mysqli_sql_exception`
+/// (`getCode()` / `getSqlState()` / `getMessage()`).
+@derive(Eq, Show)
+pub struct ServerError {
+    pub code: u16 = 0u16,
+    pub sqlstate: str = "HY000",
+    pub message: str = "",
+}
+
+/// True for duplicate-entry errors (1062, SQLSTATE 23000).
+pub fn ServerError.is_unique(e: ServerError) -> bool { e.code == 1062u16 }
+
+/// True for foreign-key constraint failures (1451/1452, SQLSTATE 23000).
+pub fn ServerError.is_foreign_key(e: ServerError) -> bool {
+    e.code == 1451u16 || e.code == 1452u16
+}
+
+/// True for NOT NULL / no-default violations (1048/1364).
+pub fn ServerError.is_not_null(e: ServerError) -> bool {
+    e.code == 1048u16 || e.code == 1364u16
+}
+
+/// True for check-constraint violations (3819).
+pub fn ServerError.is_check(e: ServerError) -> bool { e.code == 3819u16 }
+
+/// True for deadlocks (1213, SQLSTATE 40001).
+pub fn ServerError.is_deadlock(e: ServerError) -> bool { e.code == 1213u16 }
+
+/// True for lock-wait timeouts (1205).
+pub fn ServerError.is_lock_wait_timeout(e: ServerError) -> bool { e.code == 1205u16 }
+
+/// True for access-denied / bad-password errors (1045, SQLSTATE 28000).
+pub fn ServerError.is_access_denied(e: ServerError) -> bool { e.code == 1045u16 }
+
+/// True for unknown-database errors (1049).
+pub fn ServerError.is_unknown_database(e: ServerError) -> bool { e.code == 1049u16 }
+
+/// True for syntax errors (1064, SQLSTATE 42000).
+pub fn ServerError.is_syntax(e: ServerError) -> bool { e.code == 1064u16 }
+
+/// Uniform error type returned by Bloody MySQL operations.
+@derive(Eq, Show)
+pub enum Error {
+    /// Invalid configuration or connection URL.
+    Config(str),
+    /// Socket / DNS / OS level failure.
+    Io(str),
+    /// Wire-protocol violation by the peer (framing, unexpected packet).
+    Protocol(str),
+    /// Authentication failure or unsupported auth plugin.
+    Auth(str),
+    /// TLS negotiation or handshake failure.
+    Tls(str),
+    /// Server returned an ERR packet.
+    Server(ServerError),
+    /// Operation attempted on a closed connection.
+    Closed,
+    /// Feature not implemented in this version.
+    Unsupported(str),
+    /// Connect/read/write deadline expired.
+    Timeout(str),
+    /// Connection pool exhausted.
+    PoolExhausted,
+}
+
+/// Numeric MySQL error code for `e` (PHP `mysqli::$errno`); `0` when the
+/// failure did not come from the server.
+pub fn Error.errno(e: Error) -> u16 {
+    match e {
+        Error.Server(srv) => srv.code,
+        _ => 0u16,
+    }
+}
+
+/// SQLSTATE for `e` (PHP `mysqli::$sqlstate`); `"HY000"` for client errors.
+pub fn Error.sqlstate(e: Error) -> str {
+    match e {
+        Error.Server(srv) => srv.sqlstate.clone(),
+        _ => "HY000",
+    }
+}
+
+/// Human-readable message for `e` (PHP `mysqli::$error`).
+pub fn Error.message(e: Error) -> str {
+    match e {
+        Error.Config(m) => m.clone(),
+        Error.Io(m) => m.clone(),
+        Error.Protocol(m) => m.clone(),
+        Error.Auth(m) => m.clone(),
+        Error.Tls(m) => m.clone(),
+        Error.Server(srv) => srv.message.clone(),
+        Error.Closed => "connection is closed",
+        Error.Unsupported(m) => m.clone(),
+        Error.Timeout(m) => m.clone(),
+        Error.PoolExhausted => "connection pool exhausted",
+    }
+}

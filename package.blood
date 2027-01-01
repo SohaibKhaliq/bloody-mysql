@@ -1,0 +1,16 @@
+/// Bloody MySQL — MySQL / MariaDB wire-protocol client for Blood (`namespace bloody_mysql`).
+///
+/// Blood's cryptography and TLS are EARLY PRE-ALPHA and UNAUDITED. Do not use them in
+/// production. This package uses `std.crypto` SHA-1/SHA-256 for MySQL authentication
+/// scrambles and `pkg/tls` + `pkg/tls/io` for optional TLS upgrades.
+Package {
+    name: "bloody_mysql"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

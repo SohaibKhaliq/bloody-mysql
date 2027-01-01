@@ -1,0 +1,266 @@
+/// Typed MySQL values used for result cells and prepared-statement parameters.
+namespace bloody_mysql
+
+/// A calendar date (`DATE`, and the date part of `DATETIME`/`TIMESTAMP`).
+@derive(Copy, Eq, Show)
+pub struct Date {
+    pub year: u16 = 0u16,
+    pub month: u8 = 0u8,
+    pub day: u8 = 0u8,
+}
+
+/// A wall-clock date-time (`DATETIME` / `TIMESTAMP`) with microsecond precision.
+@derive(Copy, Eq, Show)
+pub struct DateTime {
+    pub year: u16 = 0u16,
+    pub month: u8 = 0u8,
+    pub day: u8 = 0u8,
+    pub hour: u8 = 0u8,
+    pub minute: u8 = 0u8,
+    pub second: u8 = 0u8,
+    pub micros: u32 = 0u32,
+}
+
+/// A MySQL `TIME` value: may be negative and may span multiple days
+/// (range `-838:59:59` .. `838:59:59`).
+@derive(Copy, Eq, Show)
+pub struct Time {
+    pub negative: bool = false,
+    pub days: u32 = 0u32,
+    pub hour: u8 = 0u8,
+    pub minute: u8 = 0u8,
+    pub second: u8 = 0u8,
+    pub micros: u32 = 0u32,
+}
+
+/// One typed MySQL value: a result cell or a prepared-statement parameter.
+///
+/// Text-protocol rows decode into these variants by column type; binary rows
+/// decode exactly. `Decimal` keeps the exact server string (no `f64` loss),
+/// matching how PHP mysqli returns `DECIMAL` as string.
+@derive(Eq, Show)
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Real(f64),
+    Text(str),
+    Bytes(Vec<u8>),
+    Date(Date),
+    DateTime(DateTime),
+    Time(Time),
+    Decimal(str),
+}
+
+/// Construct a SQL `NULL` parameter.
+@inline
+pub fn null() -> Value { Value.Null }
+
+/// Construct a boolean parameter (sent as `TINYINT` 0/1).
+@inline
+pub fn bool(v: bool) -> Value { Value.Bool(v) }
+
+/// Construct a signed 64-bit integer parameter.
+@inline
+pub fn int(v: i64) -> Value { Value.Int(v) }
+
+/// Construct an unsigned 64-bit integer parameter.
+@inline
+pub fn uint(v: u64) -> Value { Value.UInt(v) }
+
+/// Construct a double-precision parameter.
+@inline
+pub fn real(v: f64) -> Value { Value.Real(v) }
+
+/// Construct a UTF-8 text parameter by cloning `v`.
+@inline
+pub fn text(v: str) -> Value { Value.Text(v.clone()) }
+
+/// Construct a binary parameter by copying `v`.
+@inline
+pub fn bytes(v: [u8]) -> Value {
+    let b = std.bytes.Bytes.with_capacity(v.len())
+    b.push_bytes(v)
+    Value.Bytes(std.bytes.Bytes.into_vec(move b))
+}
+
+/// Construct an exact-decimal parameter from its string form (e.g. `"12.3400"`).
+@inline
+pub fn decimal(v: str) -> Value { Value.Decimal(v.clone()) }
+
+/// Whether `v` is `Value.Null`.
+@inline
+pub fn Value.is_null(v: Value) -> bool { v is Value.Null }
+
+/// Extract a boolean from `Bool`, or `Int`/`UInt` 0/1 (MySQL `BOOLEAN` is
+/// `TINYINT(1)`); anything else is `None`.
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        Value.Bool(b) => Option.Some(b),
+        Value.Int(i) => {
+            if i == 0i64 { Option.Some(false) }
+            else if i == 1i64 { Option.Some(true) }
+            else { Option.None }
+        },
+        Value.UInt(u) => {
+            if u == 0u64 { Option.Some(false) }
+            else if u == 1u64 { Option.Some(true) }
+            else { Option.None }
+        },
+        _ => Option.None,
+    }
+}
+
+/// Extract an `i64` from `Int`/`Bool`, or `UInt` when it fits.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        Value.Int(i) => Option.Some(i),
+        Value.Bool(b) => Option.Some(if b { 1i64 } else { 0i64 }),
+        Value.UInt(u) => {
+            if u <= 9223372036854775807u64 { Option.Some(u.to_i64()) } else { Option.None }
+        },
+        _ => Option.None,
+    }
+}
+
+/// Extract a `u64` from `UInt`/`Bool`, or non-negative `Int`.
+pub fn Value.as_u64(v: Value) -> Option<u64> {
+    match v {
+        Value.UInt(u) => Option.Some(u),
+        Value.Bool(b) => Option.Some(if b { 1u64 } else { 0u64 }),
+        Value.Int(i) => {
+            if i >= 0i64 { Option.Some(i.to_u64()) } else { Option.None }
+        },
+        _ => Option.None,
+    }
+}
+
+/// Extract an `f64` from `Real`, integers, or a parseable `Decimal`/`Text`.
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        Value.Real(f) => Option.Some(f),
+        Value.Int(i) => Option.Some(i.to_f64()),
+        Value.UInt(u) => Option.Some(u.to_f64()),
+        Value.Decimal(s) => parse_f64_opt(s),
+        Value.Text(s) => parse_f64_opt(s),
+        _ => Option.None,
+    }
+}
+
+/// Borrow the string of a `Text`/`Decimal` value without cloning.
+pub fn Value.as_str(v: Value) -> Option<view str> {
+    match v {
+        Value.Text(s) => Option<view str>.Some { value: s },
+        Value.Decimal(s) => Option<view str>.Some { value: s },
+        _ => Option<view str>.None,
+    }
+}
+
+/// Borrow the bytes of a `Bytes` value without cloning.
+pub fn Value.as_bytes(v: Value) -> Option<[u8]> {
+    match v {
+        Value.Bytes(b) => Option.Some(b.view_of()),
+        _ => Option.None,
+    }
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try { Option.Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+/// Render `v` the way MySQL prints it in the text protocol
+/// (`NULL` renders as the empty string; check `is_null` first if it matters).
+pub fn Value.to_text(v: Value) -> str {
+    match v {
+        Value.Null => "",
+        Value.Bool(b) => if b { "1" } else { "0" },
+        Value.Int(i) => {
+            let s: str = ""
+            std.text.push_i64(mut s, i)
+            s
+        },
+        Value.UInt(u) => {
+            let s: str = ""
+            std.text.push_u64(mut s, u)
+            s
+        },
+        Value.Real(f) => std.text.show(f),
+        Value.Text(s) => s.clone(),
+        Value.Bytes(b) => std.text.from_utf8_lossy(b.view_of()),
+        Value.Decimal(s) => s.clone(),
+        Value.Date(d) => format_date(d),
+        Value.DateTime(dt) => format_datetime(dt),
+        Value.Time(t) => format_time(t),
+    }
+}
+
+priv fn pad2(s: str, n: u64) -> str {
+    let out: str = s.clone()
+    if n < 10u64 { out.push("0") }
+    std.text.push_u64(mut out, n)
+    out
+}
+
+priv fn pad4(s: str, n: u64) -> str {
+    let out: str = s.clone()
+    if n < 1000u64 { out.push("0") }
+    if n < 100u64 { out.push("0") }
+    if n < 10u64 { out.push("0") }
+    std.text.push_u64(mut out, n)
+    out
+}
+
+priv fn pad6(s: str, n: u64) -> str {
+    let out: str = s.clone()
+    let digits: u64 = if n >= 100000u64 { 6u64 }
+        else if n >= 10000u64 { 5u64 }
+        else if n >= 1000u64 { 4u64 }
+        else if n >= 100u64 { 3u64 }
+        else if n >= 10u64 { 2u64 }
+        else { 1u64 }
+    for _i in digits..6u64 { out.push("0") }
+    std.text.push_u64(mut out, n)
+    out
+}
+
+/// Format a `Date` as `YYYY-MM-DD`.
+pub fn format_date(d: Date) -> str {
+    let s: str = pad4("", d.year.to_u64())
+    s.push("-")
+    s = pad2(s, d.month.to_u64())
+    s.push("-")
+    pad2(s, d.day.to_u64())
+}
+
+/// Format a `DateTime` as `YYYY-MM-DD HH:MM:SS[.ffffff]`.
+pub fn format_datetime(dt: DateTime) -> str {
+    let s: str = format_date(Date { year: dt.year, month: dt.month, day: dt.day })
+    s.push(" ")
+    s = pad2(s, dt.hour.to_u64())
+    s.push(":")
+    s = pad2(s, dt.minute.to_u64())
+    s.push(":")
+    s = pad2(s, dt.second.to_u64())
+    if dt.micros > 0u32 {
+        s.push(".")
+        s = pad6(s, dt.micros.to_u64())
+    }
+    s
+}
+
+/// Format a `Time` as `[-]HHH:MM:SS[.ffffff]` with hours including days.
+pub fn format_time(t: Time) -> str {
+    let s: str = if t.negative { "-" } else { "" }
+    let hours: u64 = t.days.to_u64() * 24u64 + t.hour.to_u64()
+    s = pad2(s, hours)
+    s.push(":")
+    s = pad2(s, t.minute.to_u64())
+    s.push(":")
+    s = pad2(s, t.second.to_u64())
+    if t.micros > 0u32 {
+        s.push(".")
+        s = pad6(s, t.micros.to_u64())
+    }
+    s
+}

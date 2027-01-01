@@ -1,0 +1,277 @@
+/// Connection configuration and `mysql://` URL parsing.
+namespace bloody_mysql
+
+/// TLS negotiation policy, mirroring PHP `MYSQLI_OPT_SSL_MODE` /
+/// PDO `PDO::MYSQL_ATTR_SSL_CA` style modes.
+///
+/// `Prefer` upgrades when the server advertises `CLIENT_SSL` and fails the
+/// connection if the TLS handshake then fails (no silent downgrade after the
+/// server offered TLS). `Require` and `VerifyFull` both verify the chain and
+/// server identity against the trust store (Blood `pkg/tls` has no
+/// unverified mode, so both are stronger than libmysql's `REQUIRED`);
+/// `VerifyFull` additionally rejects IP-literal hosts.
+@derive(Copy, Eq, Show)
+pub enum SslMode {
+    Disable,
+    Prefer,
+    Require,
+    VerifyFull,
+}
+
+/// One connection attribute sent in the handshake response
+/// (`CLIENT_CONNECT_ATTRS`), e.g. `program_name`.
+@derive(Eq, Show)
+pub struct ConnectAttr {
+    pub name: str,
+    pub value: str,
+}
+
+/// Parameters controlling a MySQL / MariaDB client connection.
+/// `std.Show` always redacts `password` as `"<REDACTED>"`.
+pub struct Config {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 3306u16,
+    pub user: str = "",
+    pub password: str = "",
+    /// Default database; empty means none selected at connect.
+    pub database: str = "",
+    /// Connection character set name (PHP `mysqli::set_charset`).
+    pub charset: str = "utf8mb4",
+    /// Collation name; empty selects the charset's default collation.
+    pub collation: str = "",
+    pub ssl_mode: SslMode = .Prefer,
+    /// Whole connect+auth deadline in milliseconds (`0` = no timeout).
+    pub connect_timeout_ms: u64 = 10_000u64,
+    /// Per-read deadline in milliseconds (`0` = no timeout).
+    pub read_timeout_ms: u64 = 0u64,
+    /// Per-write deadline in milliseconds (`0` = no timeout).
+    pub write_timeout_ms: u64 = 0u64,
+    /// Largest single packet payload accepted from the server.
+    pub max_packet_bytes: u64 = 67_108_864u64,
+    /// `CLIENT_FOUND_ROWS`: report matched rows instead of changed rows.
+    pub found_rows: bool = false,
+    /// `CLIENT_MULTI_STATEMENTS` + `CLIENT_MULTI_RESULTS` for `multi_query`.
+    pub multi_statements: bool = true,
+    /// Advertise `CLIENT_LOCAL_FILES`. When false (default) a server
+    /// `LOAD DATA LOCAL INFILE` request is answered with an empty file.
+    pub allow_local_infile: bool = false,
+    /// Permit `mysql_clear_password` / clear-password full auth over a
+    /// non-TLS connection. Never enable on untrusted networks.
+    pub allow_clear_password: bool = false,
+    /// Extra handshake connection attributes.
+    pub connect_attrs: Vec<ConnectAttr> = [],
+    /// Sent as the `program_name` connection attribute when non-empty.
+    pub program_name: str = "",
+}
+
+impl std.Show for Config {
+    fn show(x: Self, mut s: str) {
+        s.push("Config { host: \"")
+        s.push(x.host)
+        s.push("\", port: ")
+        s.push_u64(x.port.to_u64())
+        s.push(", user: \"")
+        s.push(x.user)
+        s.push("\", password: \"<REDACTED>\", database: \"")
+        s.push(x.database)
+        s.push("\", charset: \"")
+        s.push(x.charset)
+        s.push("\", ssl_mode: ")
+        std.Show.show(x.ssl_mode, mut s)
+        s.push(", connect_timeout_ms: ")
+        s.push_u64(x.connect_timeout_ms)
+        s.push(" }")
+    }
+}
+
+/// Validate `config` before dialing; fails with `Error.Config`.
+pub fn validate_config(config: Config) fails { Error } {
+    if config.host.is_empty() { fail Error.Config("host must not be empty") }
+    if config.port == 0u16 { fail Error.Config("port must not be 0") }
+    check_no_nul(config.host, "host")?
+    check_no_nul(config.user, "user")?
+    check_no_nul(config.database, "database")?
+    if config.max_packet_bytes < 1024u64 {
+        fail Error.Config("max_packet_bytes must be at least 1024")
+    }
+    let _ = charset_id(config.charset, config.collation)?
+}
+
+priv fn check_no_nul(s: str, label: str) fails { Error } {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 { fail Error.Config("${label} must not contain NUL") }
+    }
+}
+
+priv fn hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { Option.Some(c - '0') }
+    else if c >= 'a' && c <= 'f' { Option.Some(c - 'a' + 10u8) }
+    else if c >= 'A' && c <= 'F' { Option.Some(c - 'A' + 10u8) }
+    else { Option.None }
+}
+
+priv fn decode_pct(raw: str, label: str) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw.byte(i)
+        if c == '%' {
+            if i + 2u64 >= raw.len() {
+                fail Error.Config("truncated percent-encoding in ${label}")
+            }
+            let hi: Option<u8> = hex_val(raw.byte(i + 1u64))
+            let lo: Option<u8> = hex_val(raw.byte(i + 2u64))
+            if hi is .Some(h) {
+                if lo is .Some(l) {
+                    out.push_byte(h * 16u8 + l)
+                    i += 3u64
+                    continue
+                }
+            }
+            fail Error.Config("invalid percent-encoding in ${label}")
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    try { out.to_str()? } catch { _ => fail Error.Config("${label} is not valid UTF-8") }
+}
+
+priv fn parse_u64_cfg(val: str, label: str) -> u64 fails { Error } {
+    try { std.num.parse_u64(val)? } catch {
+        _ => fail Error.Config("invalid ${label}: ${val}")
+    }
+}
+
+priv fn parse_bool_cfg(val: str, label: str) -> bool fails { Error } {
+    if val == "true" || val == "1" { true }
+    else if val == "false" || val == "0" { false }
+    else { fail Error.Config("invalid ${label}: ${val} (want true/false)") }
+}
+
+priv fn parse_ssl_mode(val: str) -> SslMode fails { Error } {
+    if val == "disable" || val == "disabled" { .Disable }
+    else if val == "prefer" || val == "preferred" { .Prefer }
+    else if val == "require" || val == "required" { .Require }
+    else if val == "verify-full" || val == "verify_full" { .VerifyFull }
+    else { fail Error.Config("invalid ssl-mode: ${val}") }
+}
+
+/// Parse a `mysql://user:password@host:port/database?key=value` URL
+/// (also `mysqls://`, which forces `SslMode.Require` unless overridden).
+///
+/// Recognised query keys: `charset`, `collation`, `ssl-mode`,
+/// `connect_timeout_ms`, `read_timeout_ms`, `write_timeout_ms`,
+/// `found_rows`, `multi_statements`, `allow_local_infile`,
+/// `allow_clear_password`, `program_name`. Unknown keys fail closed with
+/// `Error.Config` instead of being silently ignored.
+pub fn Config.from_url(url: str) -> Config fails { Error } {
+    let cfg: Config = .{ }
+    let rest: str = ""
+    if url.starts_with("mysql://") {
+        rest = url[8u64..url.len()].clone()
+    } else if url.starts_with("mysqls://") {
+        rest = url[9u64..url.len()].clone()
+        cfg.ssl_mode = .Require
+    } else {
+        fail Error.Config("URL must start with mysql:// or mysqls://")
+    }
+    // Split query string.
+    let query: str = ""
+    let qpos: u64 = find_byte_str(rest, '?')
+    if qpos < rest.len() {
+        query = rest[qpos + 1u64..rest.len()].clone()
+        rest = rest[0u64..qpos].clone()
+    }
+    // Split path (database).
+    let slash: u64 = find_byte_str(rest, '/')
+    if slash < rest.len() {
+        let db: str = rest[slash + 1u64..rest.len()].clone()
+        rest = rest[0u64..slash].clone()
+        cfg.database = decode_pct(db, "database")?
+    }
+    // Split userinfo.
+    let at: u64 = rfind_byte_str(rest, '@')
+    if at < rest.len() {
+        let userinfo: str = rest[0u64..at].clone()
+        rest = rest[at + 1u64..rest.len()].clone()
+        let colon: u64 = find_byte_str(userinfo, ':')
+        if colon < userinfo.len() {
+            cfg.user = decode_pct(userinfo[0u64..colon].clone(), "user")?
+            cfg.password = decode_pct(
+                userinfo[colon + 1u64..userinfo.len()].clone(), "password")?
+        } else {
+            cfg.user = decode_pct(userinfo, "user")?
+        }
+    }
+    // Host[:port], with [ipv6] literal support.
+    if rest.starts_with("[") {
+        let close: u64 = find_byte_str(rest, ']')
+        if close >= rest.len() { fail Error.Config("unterminated IPv6 host in URL") }
+        cfg.host = rest[1u64..close].clone()
+        if close + 1u64 < rest.len() {
+            if rest.byte(close + 1u64) != ':' {
+                fail Error.Config("expected :port after IPv6 host")
+            }
+            let p: u64 = parse_u64_cfg(rest[close + 2u64..rest.len()].clone(), "port")?
+            if p == 0u64 || p > 65535u64 { fail Error.Config("port out of range") }
+            cfg.port = p.to_u16()
+        }
+    } else {
+        let colon: u64 = rfind_byte_str(rest, ':')
+        if colon < rest.len() {
+            cfg.host = decode_pct(rest[0u64..colon].clone(), "host")?
+            let p: u64 = parse_u64_cfg(rest[colon + 1u64..rest.len()].clone(), "port")?
+            if p == 0u64 || p > 65535u64 { fail Error.Config("port out of range") }
+            cfg.port = p.to_u16()
+        } else if !rest.is_empty() {
+            cfg.host = decode_pct(rest, "host")?
+        }
+    }
+    if !query.is_empty() {
+        let pairs: Vec<str> = query.split("&")
+        for i in 0u64..pairs.len() {
+            let pair: str = pairs[i]
+            if pair.is_empty() { continue }
+            let eq: u64 = find_byte_str(pair, '=')
+            let key: str = if eq < pair.len() { pair[0u64..eq].clone() } else { pair.clone() }
+            let val_raw: str = if eq < pair.len() {
+                pair[eq + 1u64..pair.len()].clone()
+            } else { "" }
+            let val: str = decode_pct(val_raw, key)?
+            apply_query_key(mut cfg, key, val)?
+        }
+    }
+    validate_config(cfg)?
+    cfg
+}
+
+priv fn apply_query_key(mut cfg: Config, key: str, val: str) fails { Error } {
+    if key == "charset" { cfg.charset = val.clone() }
+    else if key == "collation" { cfg.collation = val.clone() }
+    else if key == "ssl-mode" || key == "ssl_mode" { cfg.ssl_mode = parse_ssl_mode(val)? }
+    else if key == "connect_timeout_ms" { cfg.connect_timeout_ms = parse_u64_cfg(val, key)? }
+    else if key == "read_timeout_ms" { cfg.read_timeout_ms = parse_u64_cfg(val, key)? }
+    else if key == "write_timeout_ms" { cfg.write_timeout_ms = parse_u64_cfg(val, key)? }
+    else if key == "found_rows" { cfg.found_rows = parse_bool_cfg(val, key)? }
+    else if key == "multi_statements" { cfg.multi_statements = parse_bool_cfg(val, key)? }
+    else if key == "allow_local_infile" { cfg.allow_local_infile = parse_bool_cfg(val, key)? }
+    else if key == "allow_clear_password" { cfg.allow_clear_password = parse_bool_cfg(val, key)? }
+    else if key == "program_name" { cfg.program_name = val.clone() }
+    else { fail Error.Config("unknown URL query key: ${key}") }
+}
+
+priv fn find_byte_str(s: str, b: u8) -> u64 {
+    for i in 0u64..s.len() {
+        if s.byte(i) == b { return i }
+    }
+    s.len()
+}
+
+priv fn rfind_byte_str(s: str, b: u8) -> u64 {
+    let i: u64 = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == b { return i }
+    }
+    s.len()
+}

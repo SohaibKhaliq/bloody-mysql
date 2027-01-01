@@ -1,0 +1,10 @@
+Package {
+    name: "basic"
+    entry: "basic.main"
+    caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
+    deps: [
+        Dep { name: "bloody_mysql", source: .Path { path: "../.." }, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

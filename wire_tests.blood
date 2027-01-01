@@ -1,0 +1,270 @@
+namespace bloody_mysql
+
+priv fn hex_of(data: [u8]) -> str {
+    let out: str = ""
+    let digits: str = "0123456789abcdef"
+    for i in 0u64..data.len() {
+        out.push(digits[(data[i] >> 4u8).to_u64()..(data[i] >> 4u8).to_u64() + 1u64].clone())
+        out.push(digits[(data[i] & 15u8).to_u64()..(data[i] & 15u8).to_u64() + 1u64].clone())
+    }
+    out
+}
+
+test "lenenc int round trip" {
+    let cases: Vec<u64> = [0u64, 1u64, 250u64, 251u64, 65535u64, 65536u64,
+        16777215u64, 16777216u64, 4294967295u64, 18446744073709551615u64]
+    for i in 0u64..cases.len() {
+        let buf = std.bytes.Bytes.new()
+        push_lenenc_int(mut buf, cases[i])
+        let r: Reader = Reader.new(std.bytes.Bytes.into_vec(move buf))
+        assert r.lenenc_int()? == Option.Some(cases[i])
+        assert r.eof()
+    }
+}
+
+test "lenenc null and string" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(0xfbu8)
+    push_lenenc_str(mut buf, b"hello")
+    let r: Reader = Reader.new(std.bytes.Bytes.into_vec(move buf))
+    assert r.lenenc_int()? == Option.None
+    let s: Vec<u8> = r.lenenc_bytes()? ?? []
+    assert lossy_str(s.view_of()) == "hello"
+}
+
+test "packet framing splits and sequences" {
+    let (framed, next): (Vec<u8>, u8) = frame_packet(b"abc", 0u8)
+    assert next == 1u8
+    assert framed == [3u8, 0u8, 0u8, 0u8, 97u8, 98u8, 99u8]
+    let (empty, next2): (Vec<u8>, u8) = frame_packet([], 255u8)
+    assert next2 == 0u8
+    assert empty == [0u8, 0u8, 0u8, 255u8]
+}
+
+test "native password scramble known answer" {
+    let nonce: Vec<u8> = []
+    for i in 1u64..21u64 { nonce.push(i.to_u8()) }
+    let got: Vec<u8> = native_password_scramble(b"secret", nonce.view_of())
+    assert hex_of(got.view_of()) == "b32bb3a583e1340c0a1108d58b1be49781ad8c2f"
+    assert native_password_scramble(b"", nonce.view_of()).is_empty()
+}
+
+test "caching sha2 scramble known answer" {
+    let nonce: Vec<u8> = []
+    for i in 1u64..21u64 { nonce.push(i.to_u8()) }
+    let got: Vec<u8> = caching_sha2_scramble(b"secret", nonce.view_of())
+    assert hex_of(got.view_of())
+        == "746ebe205d56a0707acb3e796e834e0dd7b1d61743b26bd5202c7a623230c7c9"
+    assert caching_sha2_scramble(b"", nonce.view_of()).is_empty()
+}
+
+test "xor password with nonce" {
+    let got: Vec<u8> = xor_password_with_nonce(b"ab", [0xffu8, 0x0fu8])
+    assert got == [0x9eu8, 0x6du8, 0xffu8]
+}
+
+test "handshake parse" {
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(10u8)
+    payload.push_str("8.0.36")
+    payload.push_byte(0u8)
+    payload.push_u32_le(42u32)
+    payload.push_bytes(b"12345678")
+    payload.push_byte(0u8)
+    let caps: u32 = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH
+        | CLIENT_SSL | CLIENT_CONNECT_WITH_DB
+    payload.push_u16_le((caps & 0xffffu32).to_u16())
+    payload.push_byte(255u8)
+    payload.push_u16_le(SERVER_STATUS_AUTOCOMMIT)
+    payload.push_u16_le((caps >> 16u32).to_u16())
+    payload.push_byte(21u8)
+    for _i in 0u64..10u64 { payload.push_byte(0u8) }
+    payload.push_bytes(b"901234567890")
+    payload.push_byte(0u8)
+    payload.push_str("caching_sha2_password")
+    payload.push_byte(0u8)
+    let hs: Handshake = parse_handshake(std.bytes.Bytes.into_vec(move payload))?
+    assert hs.protocol_version == 10u8
+    assert hs.server_version == "8.0.36"
+    assert hs.connection_id == 42u32
+    assert hs.capability_flags == caps
+    assert hs.charset == 255u8
+    assert hs.auth_plugin_name == "caching_sha2_password"
+    assert lossy_str(hs.auth_data.view_of()) == "12345678901234567890"
+}
+
+test "handshake err packet" {
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(0xffu8)
+    payload.push_u16_le(1045u16)
+    payload.push_str("#28000Access denied")
+    let res: Result<Handshake, Error> = try {
+        .Ok(parse_handshake(std.bytes.Bytes.into_vec(move payload))?)
+    } catch { err => .Err(err) }
+    match move res {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.errno() == 1045u16
+            assert e.sqlstate() == "28000"
+            assert e.message() == "Access denied"
+        },
+    }
+}
+
+test "ok and eof packet parse" {
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(0u8)
+    push_lenenc_int(mut payload, 3u64)
+    push_lenenc_int(mut payload, 99u64)
+    payload.push_u16_le(SERVER_STATUS_AUTOCOMMIT | SERVER_MORE_RESULTS_EXISTS)
+    payload.push_u16_le(2u16)
+    payload.push_str("Rows matched: 3")
+    let ok: OkPacket = parse_ok_packet(std.bytes.Bytes.into_vec(move payload))?
+    assert ok.affected_rows == 3u64
+    assert ok.insert_id == 99u64
+    assert ok.warning_count == 2u16
+    assert ok.info == "Rows matched: 3"
+    assert is_eof_packet([0xfeu8, 1u8, 0u8, 2u8, 0u8])
+    assert !is_eof_packet([0xfeu8, 1u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let eof: EofPacket = parse_eof_packet([0xfeu8, 1u8, 0u8, 2u8, 0u8].to_vec())?
+    assert eof.warning_count == 1u16
+    assert eof.status_flags == 2u16
+}
+
+test "column definition parse" {
+    let payload = std.bytes.Bytes.new()
+    push_lenenc_str(mut payload, b"def")
+    push_lenenc_str(mut payload, b"app")
+    push_lenenc_str(mut payload, b"users")
+    push_lenenc_str(mut payload, b"users")
+    push_lenenc_str(mut payload, b"id")
+    push_lenenc_str(mut payload, b"id")
+    push_lenenc_int(mut payload, 12u64)
+    payload.push_u16_le(63u16)
+    payload.push_u32_le(20u32)
+    payload.push_byte(MYSQL_TYPE_LONGLONG)
+    payload.push_u16_le(PRI_KEY_FLAG | UNSIGNED_FLAG | AUTO_INCREMENT_FLAG)
+    payload.push_byte(0u8)
+    payload.push_u16_le(0u16)
+    let col: Column = parse_column_def(std.bytes.Bytes.into_vec(move payload))?
+    assert col.name == "id"
+    assert col.table == "users"
+    assert col.column_type == MYSQL_TYPE_LONGLONG
+    assert col.is_unsigned()
+    assert col.is_binary()
+}
+
+test "charset ids" {
+    assert charset_id("utf8mb4", "")? == 255u16
+    assert charset_id("utf8mb4", "utf8mb4_general_ci")? == 45u16
+    assert charset_id("latin1", "")? == 8u16
+    assert charset_id("binary", "")? == 63u16
+    let bad: Result<u16, Error> = try { .Ok(charset_id("nope", "")?) }
+        catch { err => .Err(err) }
+    assert bad.is_err()
+}
+
+test "escape string" {
+    assert escape_string("a'b\"c\\d\ne") == "a\\'b\\\"c\\\\d\\ne"
+    assert quote_ident("we`ird") == "`we``ird`"
+}
+
+test "config from url" {
+    let cfg: Config = Config.from_url(
+        "mysql://alice:p%40ss@db.example.com:3307/shop?charset=utf8mb4&ssl-mode=require&connect_timeout_ms=2500")?
+    assert cfg.host == "db.example.com"
+    assert cfg.port == 3307u16
+    assert cfg.user == "alice"
+    assert cfg.password == "p@ss"
+    assert cfg.database == "shop"
+    assert cfg.ssl_mode == .Require
+    assert cfg.connect_timeout_ms == 2500u64
+    let shown: str = std.text.show(cfg)
+    assert !shown.contains("p@ss")
+    assert shown.contains("<REDACTED>")
+}
+
+test "config url rejects unknown keys and bad scheme" {
+    let bad1: Result<Config, Error> = try {
+        .Ok(Config.from_url("postgres://u@h/db")?)
+    } catch { err => .Err(err) }
+    assert bad1.is_err()
+    let bad2: Result<Config, Error> = try {
+        .Ok(Config.from_url("mysql://u@h/db?bogus=1")?)
+    } catch { err => .Err(err) }
+    assert bad2.is_err()
+}
+
+test "server version parse" {
+    assert parse_server_version("8.0.36") == 80036u64
+    assert parse_server_version("5.5.5-10.11.14-MariaDB") == 101114u64
+    assert parse_server_version("10.11.14-MariaDB-0ubuntu0.24.04.1") == 101114u64
+}
+
+test "error mapping to sql taxonomy" {
+    let dup: Error = Error.Server(ServerError {
+        code: 1062u16, sqlstate: "23000", message: "Duplicate entry",
+    })
+    assert map_sql_error(dup) == sql.Error.UniqueViolation
+    let fk: Error = Error.Server(ServerError {
+        code: 1452u16, sqlstate: "23000", message: "FK fails",
+    })
+    assert map_sql_error(fk) == sql.Error.ForeignKeyViolation
+    assert map_sql_error(Error.Timeout("x")) == sql.Error.Timeout
+}
+
+test "value text rendering" {
+    assert Value.Int(-5i64).to_text() == "-5"
+    assert Value.Date(Date { year: 2027u16, month: 1u8, day: 2u8 }).to_text()
+        == "2027-01-02"
+    assert Value.DateTime(DateTime {
+        year: 2027u16, month: 1u8, day: 2u8, hour: 3u8, minute: 4u8,
+        second: 5u8, micros: 6000u32,
+    }).to_text() == "2027-01-02 03:04:05.006000"
+    assert Value.Time(Time {
+        negative: true, days: 1u32, hour: 2u8, minute: 3u8, second: 4u8,
+        micros: 0u32,
+    }).to_text() == "-26:03:04"
+}
+
+test "text row decode" {
+    let columns: Vec<Column> = [
+        Column { name: "id", column_type: MYSQL_TYPE_LONGLONG, flags: UNSIGNED_FLAG },
+        Column { name: "name", column_type: MYSQL_TYPE_VAR_STRING, charset: 255u16 },
+        Column { name: "price", column_type: MYSQL_TYPE_NEWDECIMAL, charset: 63u16 },
+        Column { name: "note", column_type: MYSQL_TYPE_VAR_STRING, charset: 255u16 },
+    ]
+    let payload = std.bytes.Bytes.new()
+    push_lenenc_str(mut payload, b"18446744073709551615")
+    push_lenenc_str(mut payload, b"alice")
+    push_lenenc_str(mut payload, b"12.3400")
+    payload.push_byte(0xfbu8)
+    let row: Row = decode_text_row(
+        std.bytes.Bytes.into_vec(move payload), columns.view_of())?
+    assert row.vals[0] == Value.UInt(18446744073709551615u64)
+    assert row.vals[1] == Value.Text("alice")
+    assert row.vals[2] == Value.Decimal("12.3400")
+    assert row.vals[3].is_null()
+}
+
+test "binary row decode" {
+    let columns: Vec<Column> = [
+        Column { name: "id", column_type: MYSQL_TYPE_LONGLONG },
+        Column { name: "score", column_type: MYSQL_TYPE_DOUBLE },
+        Column { name: "name", column_type: MYSQL_TYPE_VAR_STRING, charset: 255u16 },
+        Column { name: "gone", column_type: MYSQL_TYPE_LONG },
+    ]
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(0u8)
+    // Null bitmap offset 2: column 3 null -> bit 5.
+    payload.push_byte(0x20u8)
+    payload.push_u64_le(42u64)
+    payload.push_u64_le(std.f64.to_bits(1.5f64))
+    push_lenenc_str(mut payload, b"bob")
+    let row: Row = decode_binary_row(
+        std.bytes.Bytes.into_vec(move payload), columns.view_of())?
+    assert row.vals[0] == Value.Int(42i64)
+    assert row.vals[1] == Value.Real(1.5f64)
+    assert row.vals[2] == Value.Text("bob")
+    assert row.vals[3].is_null()
+}

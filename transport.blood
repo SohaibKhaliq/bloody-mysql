@@ -1,0 +1,513 @@
+/// TCP and TLS byte-stream transport over `std.sys.Net` / `std.sys.Poll` /
+/// `pkg/tls/io`. Sockets run non-blocking; every wait is bounded by a
+/// monotonic deadline (`std.u64.MAX` = no timeout) so connect/read/write
+/// timeouts from `Config` are honoured on both plain and TLS streams.
+namespace bloody_mysql
+
+priv const TLS_WRITE_CHUNK: u64 = 16_384u64
+
+/// Convert a millisecond timeout (`0` = none) to a monotonic deadline in ns.
+priv fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    if timeout_ms == 0u64 {
+        std.u64.MAX
+    } else {
+        std.u64.saturating_add(
+            std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, 1_000_000u64))
+    }
+}
+
+priv fn deadline_expired(deadline_ns: u64) -> bool needs { std.sys.Clock } {
+    deadline_ns != std.u64.MAX && std.sys.Clock.now() >= deadline_ns
+}
+
+/// Remaining wait in ns for `Poll.wait` (`None` = wait forever).
+priv fn remaining_ns(deadline_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    if deadline_ns == std.u64.MAX { return Option.None }
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline_ns { Option.Some(0u64) } else { Option.Some(deadline_ns - now) }
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    if err.kind is .WouldBlock { return true }
+    if err.kind is .Other { code } { return code == std.os.EAGAIN }
+    false
+}
+
+priv fn io_fail(err: std.sys.IoError) -> Error { Error.Io(std.text.show(err)) }
+
+priv struct PollerBox {
+    priv poll: std.sys.Poller,
+    priv events: Vec<std.sys.PollEvent>,
+    priv interest: Option<std.sys.Interest>,
+}
+
+priv fn poller_open(fd: std.os.BorrowedFd) -> PollerBox needs { std.sys.Poll } fails { Error } {
+    let poll: std.sys.Poller = try { std.sys.Poll.open()? } catch {
+        err => fail io_fail(err)
+    }
+    let want: std.sys.Interest = std.sys.Interest.of(.Readable).with(.Writable)
+    let reg: Option<std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 1u64 }, want)?
+        Option.None
+    } catch { err => Option.Some(err) }
+    if reg is .Some(err) {
+        std.sys.Poll.close(mut poll) ?? ()
+        fail io_fail(err)
+    }
+    PollerBox { poll, events: [], interest: Option.Some(want) }
+}
+
+priv fn poller_close(mut b: PollerBox) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut b.poll) ?? ()
+}
+
+/// Wait until `fd` is ready for `want` or the deadline passes.
+priv fn poller_wait(
+    fd: std.os.BorrowedFd,
+    mut b: PollerBox,
+    want: std.sys.Interest,
+    deadline_ns: u64,
+    timeout_msg: str,
+) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    if b.interest != Option.Some(want) {
+        b.interest = Option.None
+        try {
+            std.sys.Poll.modify_fd(mut b.poll, fd, std.sys.Token { raw: 1u64 }, want)?
+        } catch { err => fail io_fail(err) }
+        b.interest = Option.Some(want)
+    }
+    while true {
+        if std.tasks.scope_cancelled() {
+            fail Error.Io("operation cancelled")
+        }
+        b.events.clear()
+        let ready: Option<u64> = try {
+            Option.Some(std.sys.Poll.wait(mut b.poll, mut b.events, remaining_ns(deadline_ns))?)
+        } catch {
+            err => if err.is_interrupted() { Option.None } else { fail io_fail(err) }
+        }
+        if ready is .Some(n) {
+            if n > 0u64 { return }
+            if deadline_expired(deadline_ns) {
+                fail Error.Timeout(timeout_msg.clone())
+            }
+            // Spurious wakeup with no deadline: wait again.
+        }
+    }
+}
+
+priv linear struct PlainStream {
+    priv fd: std.os.Fd,
+    priv poller: PollerBox,
+}
+
+priv struct TlsStream {
+    priv stream: tls.io.Stream,
+    priv poller: PollerBox,
+}
+
+priv linear enum Transport {
+    Plain(PlainStream),
+    Tls(TlsStream),
+    /// Consumed by a failed TLS upgrade; never usable again.
+    Closed,
+}
+
+priv fn transport_is_tls(t: Transport) -> bool { t is .Tls { .. } }
+
+priv fn map_tls_err(err: tls.Error) -> Error { Error.Tls(std.text.show(err)) }
+
+/// Dial `host:port` (IPv4 or IPv6 literal, or DNS name) and return a
+/// non-blocking plain transport. The whole dial shares `deadline_ns`.
+priv fn dial_plain(
+    host: str,
+    port: u16,
+    deadline_ns: u64,
+) -> Transport needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let addrs: Vec<std.sys.SocketAddr> = resolve_addrs(host, port)?
+    let last_err: str = "no addresses resolved"
+    for i in 0u64..addrs.len() {
+        if deadline_expired(deadline_ns) {
+            fail Error.Timeout("connection timed out")
+        }
+        let timeout: Option<std.os.Timespec> = remaining_timespec(deadline_ns)
+        let dialed: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.connect(addrs[i], timeout)?)
+        } catch { err => .Err(err) }
+        match move dialed {
+            .Ok(fd) => {
+                let nb: Result<(), Error> = try {
+                    std.sys.Net.set_nonblocking(fd, true)?
+                    .Ok(())
+                } catch { err => .Err(io_fail(err)) }
+                if nb is .Err(e) {
+                    std.sys.Net.close_quiet(move fd)
+                    fail e
+                }
+                let poller: PollerBox = try {
+                    poller_open(fd.borrow())?
+                } catch {
+                    err => {
+                        std.sys.Net.close_quiet(move fd)
+                        fail err
+                    }
+                }
+                return .Plain(PlainStream { fd, poller })
+            },
+            .Err(err) => last_err = std.text.show(err),
+        }
+    }
+    fail Error.Io(last_err)
+}
+
+priv fn remaining_timespec(deadline_ns: u64) -> Option<std.os.Timespec> needs { std.sys.Clock } {
+    match remaining_ns(deadline_ns) {
+        Option.None => Option.None,
+        Option.Some(ns) => {
+            let ms: u64 = if ns == 0u64 { 1u64 } else { (ns - 1u64) / 1_000_000u64 + 1u64 }
+            Option.Some(std.os.Timespec {
+                sec: (ms / 1000u64).to_i64(),
+                nsec: ((ms % 1000u64) * 1_000_000u64).to_i64(),
+            })
+        },
+    }
+}
+
+priv fn resolve_addrs(
+    host: str,
+    port: u16,
+) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Error } {
+    let v4: Option<std.sys.Ipv4Addr> = try {
+        Option.Some(std.sys.Ipv4Addr.parse(host)?)
+    } catch { std.Malformed { .. } => Option.None }
+    if v4 is .Some(ip) {
+        return [std.sys.SocketAddr.V4 { ip, port }]
+    }
+    let v6: Option<std.sys.Ipv6Addr> = try {
+        Option.Some(std.sys.Ipv6Addr.parse(host)?)
+    } catch { std.Malformed { .. } => Option.None }
+    if v6 is .Some(ip) {
+        return [std.sys.SocketAddr.V6 { ip, port, scope_id: 0u32 }]
+    }
+    let names: Vec<str> = try { std.sys.Dns.resolve(host)? } catch {
+        err => fail Error.Io(std.text.show(err))
+    }
+    let out: Vec<std.sys.SocketAddr> = []
+    for i in 0u64..names.len() {
+        let a4: Option<std.sys.Ipv4Addr> = try {
+            Option.Some(std.sys.Ipv4Addr.parse(names[i])?)
+        } catch { std.Malformed { .. } => Option.None }
+        if a4 is .Some(ip) {
+            out.push(std.sys.SocketAddr.V4 { ip, port })
+            continue
+        }
+        let a6: Option<std.sys.Ipv6Addr> = try {
+            Option.Some(std.sys.Ipv6Addr.parse(names[i])?)
+        } catch { std.Malformed { .. } => Option.None }
+        if a6 is .Some(ip) {
+            out.push(std.sys.SocketAddr.V6 { ip, port, scope_id: 0u32 })
+        }
+    }
+    if out.is_empty() {
+        fail Error.Io("DNS lookup returned no usable addresses for ${host}")
+    }
+    out
+}
+
+/// Upgrade a plain transport to TLS 1.3, verifying chain and identity
+/// against `roots`. Always consumes/closes the plain stream on error.
+priv fn upgrade_tls(
+    move t: Transport,
+    host: str,
+    move roots: tls.TrustStore,
+    deadline_ns: u64,
+) -> Transport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    let plain: PlainStream = match move t {
+        .Plain(p) => move p,
+        .Tls(existing) => return .Tls(existing),
+        .Closed => fail Error.Closed,
+    }
+    let PlainStream { fd, poller } = move plain
+    if roots.len() == 0u64 {
+        poller_close(mut poller)
+        std.sys.Net.close_quiet(move fd)
+        fail Error.Tls("TLS trust store is empty")
+    }
+    let server_name: tls.ServerName = try { tls.ServerName.parse(host)? } catch {
+        _ => {
+            poller_close(mut poller)
+            std.sys.Net.close_quiet(move fd)
+            fail Error.Tls("invalid TLS server name: ${host}")
+        }
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    let seed_ok: bool = fill_seed(mut seed)
+    if !seed_ok {
+        poller_close(mut poller)
+        std.sys.Net.close_quiet(move fd)
+        fail Error.Tls("failed to generate TLS random seed")
+    }
+    let cfg: tls.ClientConfig = tls.ClientConfig { server_name, roots }
+    let initial: tls.io.Handshake = try {
+        tls.io.Handshake.client_manual(move cfg, move fd, seed, std.sys.Clock.wall())?
+    } catch {
+        err => {
+            poller_close(mut poller)
+            fail map_tls_err(err)
+        }
+    }
+    std.mem.volatile_zero(mut seed)
+    loop (hs: tls.io.Handshake = initial) {
+        if deadline_expired(deadline_ns) {
+            hs.close()
+            poller_close(mut poller)
+            fail Error.Timeout("TLS handshake timed out")
+        }
+        let step: tls.io.Drive = try { hs.advance()? } catch {
+            err => {
+                poller_close(mut poller)
+                fail map_tls_err(err)
+            }
+        }
+        match step {
+            tls.io.Drive.Open { stream } => {
+                break .Tls(TlsStream { stream, poller })
+            },
+            tls.io.Drive.Waiting { hs: next } => {
+                let want: std.sys.Interest = if next.wants_write() {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let waited: Result<(), Error> = try {
+                    poller_wait(next.borrow_fd(), mut poller, want, deadline_ns,
+                        "TLS handshake timed out")?
+                    .Ok(())
+                } catch { err => .Err(err) }
+                if waited is .Err(e) {
+                    next.close()
+                    poller_close(mut poller)
+                    fail e
+                }
+                continue(next)
+            },
+        }
+    }
+}
+
+priv fn fill_seed(mut seed: [u8; 32]) -> bool needs { std.sys.Random } {
+    let raw: Result<Vec<u8>, std.os.Errno> = try {
+        .Ok(std.sys.Random.bytes(32u64)?)
+    } catch { err => .Err(err) }
+    match move raw {
+        .Err(_) => false,
+        .Ok(vec) => {
+            if vec.len() != 32u64 { return false }
+            let buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(move vec)
+            defer buf.zeroize()
+            let _ = std.slice.copy_bytes(mut seed, buf.view_of())
+            true
+        },
+    }
+}
+
+/// Write all of `data` before `deadline_ns`.
+priv fn transport_write_all(
+    mut t: Transport,
+    data: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if data.len() == 0u64 { return }
+    let cur: Transport = move t
+    match cur {
+        .Plain(plain) => {
+            let res: Result<(), Error> = try {
+                plain_write_all(mut plain, data, deadline_ns)?
+                .Ok(())
+            } catch { err => .Err(err) }
+            t = .Plain(plain)
+            if res is .Err(e) { fail e }
+        },
+        .Tls(tls_s) => {
+            let res: Result<(), Error> = try {
+                tls_write_all(mut tls_s, data, deadline_ns)?
+                .Ok(())
+            } catch { err => .Err(err) }
+            t = .Tls(tls_s)
+            if res is .Err(e) { fail e }
+        },
+        .Closed => {
+            t = .Closed
+            fail Error.Closed
+        },
+    }
+}
+
+priv fn plain_write_all(
+    mut p: PlainStream,
+    data: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let at: u64 = 0u64
+    let empty: [u8; 0] = []
+    while at < data.len() {
+        let step: Result<u64, Error> = try {
+            .Ok(std.sys.Net.send_vectored2(p.fd, data[at..data.len()], empty)?)
+        } catch {
+            err => {
+                if err.is_interrupted() { .Ok(0u64) }
+                else if is_would_block(err) { .Err(Error.Timeout("blocked")) }
+                else { .Err(io_fail(err)) }
+            }
+        }
+        match step {
+            .Ok(n) => at += n,
+            .Err(e) => {
+                if e is .Timeout { .. } {
+                    poller_wait(p.fd.borrow(), mut p.poller,
+                        std.sys.Interest.of(.Writable), deadline_ns, "write timed out")?
+                } else {
+                    fail e
+                }
+            },
+        }
+    }
+}
+
+priv fn tls_write_all(
+    mut s: TlsStream,
+    data: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let at: u64 = 0u64
+    while at < data.len() || s.stream.wants_write() {
+        if at < data.len() {
+            let chunk: u64 = std.num.min<u64>(TLS_WRITE_CHUNK, data.len() - at)
+            let cur: tls.io.Stream = move s.stream
+            let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write(data[at..at + chunk])
+            s.stream = next
+            match flow {
+                tls.io.Flow.Moved { n } => {
+                    if n == 0u64 { fail Error.Io("TLS write made no progress") }
+                    at += n
+                },
+                tls.io.Flow.Blocked => {
+                    poller_wait(s.stream.borrow_fd(), mut s.poller,
+                        std.sys.Interest.of(.Writable), deadline_ns, "write timed out")?
+                },
+                tls.io.Flow.Ended => fail Error.Io("TLS stream ended during write"),
+                tls.io.Flow.Failed { error } => fail map_tls_err(error),
+            }
+        } else {
+            match s.stream.flush() {
+                tls.io.Flush.Done => break,
+                tls.io.Flush.Pending => {
+                    poller_wait(s.stream.borrow_fd(), mut s.poller,
+                        std.sys.Interest.of(.Writable), deadline_ns, "write timed out")?
+                },
+                tls.io.Flush.Failed { error } => fail map_tls_err(error),
+            }
+        }
+    }
+}
+
+/// Read some bytes onto the end of `dst`; returns count, `0` on clean EOF.
+priv fn transport_read_some(
+    mut t: Transport,
+    mut dst: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let cur: Transport = move t
+    match cur {
+        .Plain(plain) => {
+            let res: Result<u64, Error> = try {
+                .Ok(plain_read_some(mut plain, mut dst, max_bytes, deadline_ns)?)
+            } catch { err => .Err(err) }
+            t = .Plain(plain)
+            match res { .Ok(n) => n, .Err(e) => fail e }
+        },
+        .Tls(tls_s) => {
+            let res: Result<u64, Error> = try {
+                .Ok(tls_read_some(mut tls_s, mut dst, deadline_ns)?)
+            } catch { err => .Err(err) }
+            t = .Tls(tls_s)
+            match res { .Ok(n) => n, .Err(e) => fail e }
+        },
+        .Closed => {
+            t = .Closed
+            fail Error.Closed
+        },
+    }
+}
+
+priv fn plain_read_some(
+    mut p: PlainStream,
+    mut dst: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    while true {
+        let step: Result<Option<u64>, Error> = try {
+            .Ok(Option.Some(std.sys.Net.recv_upto(p.fd, mut dst, max_bytes)?))
+        } catch {
+            err => {
+                if err.is_interrupted() { .Ok(Option.None) }
+                else if is_would_block(err) { .Ok(Option.None) }
+                else { .Err(io_fail(err)) }
+            }
+        }
+        match move step {
+            .Ok(.Some(n)) => return n,
+            .Ok(.None) => {
+                poller_wait(p.fd.borrow(), mut p.poller,
+                    std.sys.Interest.of(.Readable), deadline_ns, "read timed out")?
+            },
+            .Err(e) => fail e.clone(),
+        }
+    }
+    0u64
+}
+
+priv fn tls_read_some(
+    mut s: TlsStream,
+    mut dst: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    while true {
+        let cur: tls.io.Stream = move s.stream
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut dst)
+        s.stream = next
+        match flow {
+            tls.io.Flow.Moved { n } => return n,
+            tls.io.Flow.Blocked => {
+                let want: std.sys.Interest = if s.stream.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                poller_wait(s.stream.borrow_fd(), mut s.poller, want, deadline_ns,
+                    "read timed out")?
+            },
+            tls.io.Flow.Ended => return 0u64,
+            tls.io.Flow.Failed { error } => fail map_tls_err(error),
+        }
+    }
+    0u64
+}
+
+priv fn transport_close(move t: Transport) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    match move t {
+        .Plain(plain) => {
+            let PlainStream { fd, poller } = move plain
+            poller_close(mut poller)
+            std.sys.Net.close_quiet(move fd)
+        },
+        .Tls(tls_s) => {
+            let TlsStream { stream, poller } = move tls_s
+            poller_close(mut poller)
+            stream.close()
+        },
+        .Closed => {},
+    }
+}

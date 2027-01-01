@@ -1,0 +1,438 @@
+/// `sql.Db` adapter: run `pkg/sql` code (`sql.query_one`, `sql.exec`,
+/// `sql.InTx`, derived rows, query builder with `Dialect.Mysql`) on MySQL /
+/// MariaDB through Bloody MySQL.
+///
+/// v0.1 is a single-connection adapter: one `Conn` behind a mutex, one
+/// transaction at a time. Concurrent transactions on separate pooled
+/// connections (like `sql.pg`) are planned; use `Pool` directly for
+/// concurrent dedicated connections meanwhile.
+namespace bloody_mysql
+
+/// Peer service exposing the most recent server error (exact code +
+/// SQLSTATE), since `sql.Error` is a payload-free taxonomy.
+pub service Mysql {
+    fn last_server_error() -> Option<ServerError>
+}
+
+priv struct AdapterState {
+    priv conn: Option<Conn>,
+    priv config: Config,
+    priv roots: Option<tls.TrustStore>,
+    priv tx_id: u64,
+    priv next_tx: u64,
+    priv last_error: Option<ServerError>,
+}
+
+priv struct Adapter {
+    priv state: std.sync.Shared<std.sync.Mutex<AdapterState>>,
+}
+
+priv fn adapter_new(config: Config) -> Adapter {
+    Adapter {
+        state: std.sync.Shared.new_mutex<AdapterState>(AdapterState {
+            conn: Option.None,
+            config: config.clone(),
+            roots: Option.None,
+            tx_id: 0u64,
+            next_tx: 1u64,
+            last_error: Option.None,
+        }),
+    }
+}
+
+/// Single-connection `sql.Db` layer using system TLS trust roots.
+/// The connection is dialed lazily on first use and closed on `provide` exit.
+pub layer Open(config: Config): sql.Db, Mysql
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { sql.Error }
+{
+    let adapter: Adapter = adapter_new(config)
+    defer adapter_close(move adapter)
+
+    fn dialect() -> sql.Dialect { .Mysql }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let _ = stmt_id
+        adapter_run(adapter, tx, kind, s, params)?
+    }
+    fn exec_script(s: str) fails { sql.Error } { adapter_exec_script(adapter, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { adapter_begin(adapter, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { adapter_commit(adapter, tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { adapter_rollback(adapter, tx_id)? }
+    fn last_server_error() -> Option<ServerError> { adapter_last_error(adapter) }
+}
+
+/// Single-connection `sql.Db` layer with an explicit TLS trust store.
+pub layer OpenWithRoots(config: Config, move roots: tls.TrustStore): sql.Db, Mysql
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { sql.Error }
+{
+    let adapter: Adapter = adapter_new_roots(config, roots)
+    defer adapter_close(move adapter)
+
+    fn dialect() -> sql.Dialect { .Mysql }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let _ = stmt_id
+        provide { UnusedTlsRoots } { adapter_run(adapter, tx, kind, s, params)? }
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        provide { UnusedTlsRoots } { adapter_exec_script(adapter, s)? }
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        provide { UnusedTlsRoots } { adapter_begin(adapter, mode)? }
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        provide { UnusedTlsRoots } { adapter_commit(adapter, tx_id)? }
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        provide { UnusedTlsRoots } { adapter_rollback(adapter, tx_id)? }
+    }
+    fn last_server_error() -> Option<ServerError> { adapter_last_error(adapter) }
+}
+
+priv fn adapter_new_roots(config: Config, move roots: tls.TrustStore) -> Adapter {
+    Adapter {
+        state: std.sync.Shared.new_mutex<AdapterState>(AdapterState {
+            conn: Option.None,
+            config: config.clone(),
+            roots: Option.Some(move roots),
+            tx_id: 0u64,
+            next_tx: 1u64,
+            last_error: Option.None,
+        }),
+    }
+}
+
+priv fn adapter_last_error(a: Adapter) -> Option<ServerError> {
+    std.sync.Shared.with_mutex<AdapterState, Option<ServerError>>(
+        a.state, |mut st: AdapterState| -> Option<ServerError> { st.last_error.clone() })
+}
+
+priv fn adapter_close(move a: Adapter) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Adapter { state } = move a
+    let st: AdapterState = unwrap_adapter_state(move state)
+    match move st.conn {
+        Option.Some(c) => c.close(),
+        Option.None => {},
+    }
+}
+
+priv fn trap_unreachable_adapter(bad: bool) requires !bad {}
+
+priv fn unwrap_adapter_state(
+    move sh: std.sync.Shared<std.sync.Mutex<AdapterState>>,
+) -> AdapterState {
+    loop (cur: std.sync.Shared<std.sync.Mutex<AdapterState>> = move sh) {
+        match move std.sync.Shared.try_unwrap_mutex<AdapterState>(move cur) {
+            .Ok(st) => break move st,
+            .Err(still) => {
+                trap_unreachable_adapter(true)
+                continue(move still)
+            },
+        }
+    }
+}
+
+/// Take the connection out of the state, dialing lazily on first use.
+/// Pair every successful checkout with `adapter_checkin`.
+priv fn adapter_checkout(a: Adapter)
+    -> Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { Error }
+{
+    let taken: Option<Conn> = std.sync.Shared.with_mutex<AdapterState, Option<Conn>>(
+        a.state, |mut st: AdapterState| -> Option<Conn> {
+            std.mem.replace(mut st.conn, Option.None)
+        })
+    match move taken {
+        Option.Some(c) => move c,
+        Option.None => {
+            let cfg: Config = std.sync.Shared.with_mutex<AdapterState, Config>(
+                a.state, |mut st: AdapterState| -> Config { st.config.clone() })
+            let roots: Option<tls.TrustStore> =
+                std.sync.Shared.with_mutex<AdapterState, Option<tls.TrustStore>>(
+                    a.state, |mut st: AdapterState| -> Option<tls.TrustStore> {
+                        std.mem.replace(mut st.roots, Option.None)
+                    })
+            match move roots {
+                Option.Some(r) => connect_with_roots(cfg, move r)?,
+                Option.None => connect(cfg)?,
+            }
+        },
+    }
+}
+
+/// Return a checked-out connection, discarding it if it died. Records the
+/// server error from `res_err` (if any) for `Mysql.last_server_error`.
+priv fn adapter_checkin(a: Adapter, move conn: Conn, res_err: Option<Error>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    if conn.is_closed() {
+        conn.close()
+    } else {
+        let old: Option<Conn> = std.sync.Shared.with_mutex<AdapterState, Option<Conn>>(
+            a.state, |mut st: AdapterState| -> Option<Conn> {
+                std.mem.replace(mut st.conn, Option.Some(move conn))
+            })
+        match move old {
+            Option.Some(stale) => stale.close(),
+            Option.None => {},
+        }
+    }
+    if res_err is .Some(e) {
+        if e is .Server { .. } {
+            record_adapter_error(a, e)
+        }
+    }
+}
+
+priv fn record_adapter_error(a: Adapter, e: Error) {
+    if e is .Server(srv) {
+        std.sync.Shared.with_mutex<AdapterState, ()>(
+            a.state, |mut st: AdapterState| { st.last_error = Option.Some(srv.clone()) })
+    }
+}
+
+priv fn adapter_tx_id(a: Adapter) -> u64 {
+    std.sync.Shared.with_mutex<AdapterState, u64>(
+        a.state, |mut st: AdapterState| -> u64 { st.tx_id })
+}
+
+priv fn adapter_run(
+    a: Adapter,
+    tx: sql.TxScope,
+    kind: sql.BatchKind,
+    s: str,
+    params: [sql.Val],
+) -> sql.BatchOut needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    let active: u64 = adapter_tx_id(a)
+    match tx {
+        sql.TxScope.Auto => {
+            if active != 0u64 { fail sql.Error.Busy }
+        },
+        sql.TxScope.In(id) => {
+            if active == 0u64 || id != active { fail sql.Error.Transaction }
+        },
+    }
+    let values: Vec<Value> = []
+    for i in 0u64..params.len() {
+        values.push(val_to_value(params[i])?)
+    }
+    let conn: Conn = try { adapter_checkout(a)? } catch { err => fail map_sql_error(err) }
+    let res: Result<QueryResult, Error> = try {
+        .Ok(conn.execute_query(s, values.view_of())?)
+    } catch { err => .Err(err) }
+    let err_copy: Option<Error> = match res {
+        .Ok(_) => Option.None,
+        .Err(e) => Option.Some(e.clone()),
+    }
+    adapter_checkin(a, move conn, err_copy)
+    match move res {
+        .Ok(qr) => {
+            match kind {
+                sql.BatchKind.Exec => sql.BatchOut.Exec {
+                    changes: qr.affected_rows.to_i64(),
+                },
+                sql.BatchKind.Query => sql.BatchOut.Rows { rows: result_to_rows(qr) },
+                sql.BatchKind.Returning => {
+                    // MySQL has no RETURNING; surface rows if the server
+                    // produced a result set, else an empty set.
+                    sql.BatchOut.Rows { rows: result_to_rows(qr) }
+                },
+            }
+        },
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn adapter_exec_script(
+    a: Adapter,
+    s: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    if adapter_tx_id(a) != 0u64 { fail sql.Error.Busy }
+    let conn: Conn = try { adapter_checkout(a)? } catch { err => fail map_sql_error(err) }
+    let res: Result<(), Error> = try {
+        let _ = conn.multi_query(s)?
+        while conn.more_results() {
+            let _ = conn.next_result()
+        }
+        .Ok(())
+    } catch { err => .Err(err) }
+    let err_copy: Option<Error> = match res {
+        .Ok(()) => Option.None,
+        .Err(e) => Option.Some(e.clone()),
+    }
+    adapter_checkin(a, move conn, err_copy)
+    if res is .Err(e) { fail map_sql_error(e) }
+}
+
+priv fn adapter_begin(
+    a: Adapter,
+    mode: sql.TxMode,
+) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    if adapter_tx_id(a) != 0u64 { fail sql.Error.Busy }
+    let flags: u64 = match mode {
+        sql.TxMode.Deferred => 0u64,
+        sql.TxMode.Immediate => TRANS_START_READ_WRITE,
+        sql.TxMode.Exclusive => TRANS_START_READ_WRITE,
+        sql.TxMode.ReadOnly => TRANS_START_READ_ONLY,
+    }
+    let conn: Conn = try { adapter_checkout(a)? } catch { err => fail map_sql_error(err) }
+    let res: Result<(), Error> = try {
+        if mode is .Exclusive {
+            let _ = conn.query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")?
+        }
+        conn.begin_transaction(flags, "")?
+        .Ok(())
+    } catch { err => .Err(err) }
+    let err_copy: Option<Error> = match res {
+        .Ok(()) => Option.None,
+        .Err(e) => Option.Some(e.clone()),
+    }
+    adapter_checkin(a, move conn, err_copy)
+    if res is .Err(e) { fail map_sql_error(e) }
+    std.sync.Shared.with_mutex<AdapterState, u64>(
+        a.state, |mut st: AdapterState| -> u64 {
+            let id: u64 = st.next_tx
+            st.next_tx += 1u64
+            st.tx_id = id
+            id
+        })
+}
+
+priv fn adapter_commit(
+    a: Adapter,
+    tx_id: u64,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    if adapter_tx_id(a) != tx_id || tx_id == 0u64 { fail sql.Error.Transaction }
+    let conn: Conn = try { adapter_checkout(a)? } catch { err => fail map_sql_error(err) }
+    let res: Result<(), Error> = try {
+        conn.commit()?
+        .Ok(())
+    } catch { err => .Err(err) }
+    let err_copy: Option<Error> = match res {
+        .Ok(()) => Option.None,
+        .Err(e) => Option.Some(e.clone()),
+    }
+    adapter_checkin(a, move conn, err_copy)
+    clear_adapter_tx(a)
+    if res is .Err(e) { fail map_sql_error(e) }
+}
+
+priv fn adapter_rollback(
+    a: Adapter,
+    tx_id: u64,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { sql.Error } {
+    if adapter_tx_id(a) != tx_id || tx_id == 0u64 { fail sql.Error.Transaction }
+    let conn: Conn = try { adapter_checkout(a)? } catch { err => fail map_sql_error(err) }
+    let res: Result<(), Error> = try {
+        conn.rollback()?
+        .Ok(())
+    } catch { err => .Err(err) }
+    let err_copy: Option<Error> = match res {
+        .Ok(()) => Option.None,
+        .Err(e) => Option.Some(e.clone()),
+    }
+    adapter_checkin(a, move conn, err_copy)
+    clear_adapter_tx(a)
+    if res is .Err(e) { fail map_sql_error(e) }
+}
+
+priv fn clear_adapter_tx(a: Adapter) {
+    std.sync.Shared.with_mutex<AdapterState, ()>(
+        a.state, |mut st: AdapterState| { st.tx_id = 0u64 })
+}
+
+priv fn val_to_value(v: sql.Val) -> Value fails { sql.Error } {
+    match v {
+        sql.Val.Null => Value.Null,
+        sql.Val.Bool(b) => Value.Bool(b),
+        sql.Val.Int(i) => Value.Int(i),
+        sql.Val.Real(f) => Value.Real(f),
+        sql.Val.Text(s) => Value.Text(s.clone()),
+        sql.Val.Bytes(b) => Value.Bytes(b.clone()),
+        sql.Val.Ext { dialect, .. } => {
+            if dialect is .Mysql {
+                fail sql.Error.Usage
+            }
+            fail sql.Error.Usage
+        },
+    }
+}
+
+priv fn value_to_val(v: Value) -> sql.Val {
+    match v {
+        Value.Null => sql.Val.Null,
+        Value.Bool(b) => sql.Val.Bool(b),
+        Value.Int(i) => sql.Val.Int(i),
+        Value.UInt(u) => {
+            if u <= 9223372036854775807u64 {
+                sql.Val.Int(u.to_i64())
+            } else {
+                let s: str = ""
+                std.text.push_u64(mut s, u)
+                sql.Val.Text(s)
+            }
+        },
+        Value.Real(f) => sql.Val.Real(f),
+        Value.Text(s) => sql.Val.Text(s.clone()),
+        Value.Bytes(b) => sql.Val.Bytes(b.clone()),
+        Value.Decimal(s) => sql.Val.Text(s.clone()),
+        Value.Date(d) => sql.Val.Text(format_date(d)),
+        Value.DateTime(dt) => sql.Val.Text(format_datetime(dt)),
+        Value.Time(t) => sql.Val.Text(format_time(t)),
+    }
+}
+
+priv fn result_to_rows(qr: QueryResult) -> sql.Rows {
+    let columns: Vec<str> = []
+    for i in 0u64..qr.columns.len() {
+        columns.push(qr.columns[i].name.clone())
+    }
+    let items: Vec<sql.Record> = []
+    for i in 0u64..qr.rows.len() {
+        let vals: Vec<sql.Val> = []
+        for j in 0u64..qr.rows[i].vals.len() {
+            vals.push(value_to_val(qr.rows[i].vals[j].clone()))
+        }
+        items.push(sql.Record { vals })
+    }
+    sql.Rows { columns, items }
+}
+
+/// Map a Bloody MySQL error onto the `sql.Error` taxonomy by MySQL code.
+pub fn map_sql_error(e: Error) -> sql.Error {
+    match e {
+        Error.Server(srv) => {
+            if srv.code == 1062u16 { sql.Error.UniqueViolation }
+            else if srv.code == 1451u16 || srv.code == 1452u16 {
+                sql.Error.ForeignKeyViolation
+            }
+            else if srv.code == 1048u16 || srv.code == 1364u16 || srv.code == 3819u16
+                || srv.code == 4025u16 {
+                sql.Error.Constraint
+            }
+            else if srv.code == 1213u16 || srv.code == 1205u16 { sql.Error.Busy }
+            else if srv.code == 1064u16 { sql.Error.Syntax { at: 0u64 } }
+            else if srv.code == 1045u16 || srv.code == 1049u16 || srv.code == 2003u16 {
+                sql.Error.Connection
+            }
+            else if srv.sqlstate.starts_with("23") { sql.Error.Constraint }
+            else if srv.sqlstate.starts_with("08") || srv.sqlstate.starts_with("28") {
+                sql.Error.Connection
+            }
+            else if srv.sqlstate.starts_with("40") { sql.Error.Transaction }
+            else if srv.sqlstate.starts_with("42") { sql.Error.Usage }
+            else if srv.sqlstate.starts_with("22") { sql.Error.Decode }
+            else { sql.Error.Internal }
+        },
+        Error.Timeout(_) => sql.Error.Timeout,
+        Error.PoolExhausted => sql.Error.Busy,
+        Error.Closed => sql.Error.Connection,
+        Error.Config(_) => sql.Error.Usage,
+        Error.Unsupported(_) => sql.Error.Usage,
+        Error.Auth(_) => sql.Error.Connection,
+        Error.Tls(_) => sql.Error.Connection,
+        Error.Io(_) => sql.Error.Connection,
+        Error.Protocol(_) => sql.Error.Internal,
+    }
+}

@@ -1,0 +1,792 @@
+/// MySQL client/server protocol constants and pure wire codecs:
+/// length-encoded integers/strings, packet framing, handshake parsing,
+/// authentication scrambles, column definitions, OK/ERR/EOF packets.
+///
+/// Reference: MySQL Internals Manual, "Connection Phase" and "Text Protocol"
+/// (dev.mysql.com/doc/internals/en/). MariaDB protocol extensions are
+/// tolerated (unknown trailing handshake bytes are ignored).
+namespace bloody_mysql
+
+// ---- Capability flags (CLIENT_*) ----
+pub const CLIENT_LONG_PASSWORD: u32 = 0x0000_0001u32
+pub const CLIENT_FOUND_ROWS: u32 = 0x0000_0002u32
+pub const CLIENT_LONG_FLAG: u32 = 0x0000_0004u32
+pub const CLIENT_CONNECT_WITH_DB: u32 = 0x0000_0008u32
+pub const CLIENT_NO_SCHEMA: u32 = 0x0000_0010u32
+pub const CLIENT_COMPRESS: u32 = 0x0000_0020u32
+pub const CLIENT_ODBC: u32 = 0x0000_0040u32
+pub const CLIENT_LOCAL_FILES: u32 = 0x0000_0080u32
+pub const CLIENT_IGNORE_SPACE: u32 = 0x0000_0100u32
+pub const CLIENT_PROTOCOL_41: u32 = 0x0000_0200u32
+pub const CLIENT_INTERACTIVE: u32 = 0x0000_0400u32
+pub const CLIENT_SSL: u32 = 0x0000_0800u32
+pub const CLIENT_IGNORE_SIGPIPE: u32 = 0x0000_1000u32
+pub const CLIENT_TRANSACTIONS: u32 = 0x0000_2000u32
+pub const CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000u32
+pub const CLIENT_MULTI_STATEMENTS: u32 = 0x0001_0000u32
+pub const CLIENT_MULTI_RESULTS: u32 = 0x0002_0000u32
+pub const CLIENT_PS_MULTI_RESULTS: u32 = 0x0004_0000u32
+pub const CLIENT_PLUGIN_AUTH: u32 = 0x0008_0000u32
+pub const CLIENT_CONNECT_ATTRS: u32 = 0x0010_0000u32
+pub const CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA: u32 = 0x0020_0000u32
+pub const CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS: u32 = 0x0040_0000u32
+pub const CLIENT_SESSION_TRACK: u32 = 0x0080_0000u32
+pub const CLIENT_DEPRECATE_EOF: u32 = 0x0100_0000u32
+pub const CLIENT_OPTIONAL_RESULTSET_METADATA: u32 = 0x0200_0000u32
+pub const CLIENT_ZSTD_COMPRESSION_ALGORITHM: u32 = 0x0400_0000u32
+pub const CLIENT_QUERY_ATTRIBUTES: u32 = 0x0800_0000u32
+pub const CLIENT_MULTI_FACTOR_AUTHENTICATION: u32 = 0x1000_0000u32
+pub const CLIENT_CAPABILITY_EXTENSION: u32 = 0x2000_0000u32
+pub const CLIENT_SSL_VERIFY_SERVER_CERT: u32 = 0x4000_0000u32
+pub const CLIENT_REMEMBER_OPTIONS: u32 = 0x8000_0000u32
+
+// ---- Server status flags ----
+pub const SERVER_STATUS_IN_TRANS: u16 = 0x0001u16
+pub const SERVER_STATUS_AUTOCOMMIT: u16 = 0x0002u16
+pub const SERVER_MORE_RESULTS_EXISTS: u16 = 0x0008u16
+pub const SERVER_STATUS_NO_GOOD_INDEX_USED: u16 = 0x0010u16
+pub const SERVER_STATUS_NO_INDEX_USED: u16 = 0x0020u16
+pub const SERVER_STATUS_CURSOR_EXISTS: u16 = 0x0040u16
+pub const SERVER_STATUS_LAST_ROW_SENT: u16 = 0x0080u16
+pub const SERVER_STATUS_DB_DROPPED: u16 = 0x0100u16
+pub const SERVER_STATUS_NO_BACKSLASH_ESCAPES: u16 = 0x0200u16
+pub const SERVER_STATUS_METADATA_CHANGED: u16 = 0x0400u16
+pub const SERVER_QUERY_WAS_SLOW: u16 = 0x0800u16
+pub const SERVER_PS_OUT_PARAMS: u16 = 0x1000u16
+pub const SERVER_STATUS_IN_TRANS_READONLY: u16 = 0x2000u16
+pub const SERVER_SESSION_STATE_CHANGED: u16 = 0x4000u16
+
+// ---- Column types (MYSQL_TYPE_*) ----
+pub const MYSQL_TYPE_DECIMAL: u8 = 0u8
+pub const MYSQL_TYPE_TINY: u8 = 1u8
+pub const MYSQL_TYPE_SHORT: u8 = 2u8
+pub const MYSQL_TYPE_LONG: u8 = 3u8
+pub const MYSQL_TYPE_FLOAT: u8 = 4u8
+pub const MYSQL_TYPE_DOUBLE: u8 = 5u8
+pub const MYSQL_TYPE_NULL: u8 = 6u8
+pub const MYSQL_TYPE_TIMESTAMP: u8 = 7u8
+pub const MYSQL_TYPE_LONGLONG: u8 = 8u8
+pub const MYSQL_TYPE_INT24: u8 = 9u8
+pub const MYSQL_TYPE_DATE: u8 = 10u8
+pub const MYSQL_TYPE_TIME: u8 = 11u8
+pub const MYSQL_TYPE_DATETIME: u8 = 12u8
+pub const MYSQL_TYPE_YEAR: u8 = 13u8
+pub const MYSQL_TYPE_NEWDATE: u8 = 14u8
+pub const MYSQL_TYPE_VARCHAR: u8 = 15u8
+pub const MYSQL_TYPE_BIT: u8 = 16u8
+pub const MYSQL_TYPE_TIMESTAMP2: u8 = 17u8
+pub const MYSQL_TYPE_DATETIME2: u8 = 18u8
+pub const MYSQL_TYPE_TIME2: u8 = 19u8
+pub const MYSQL_TYPE_JSON: u8 = 245u8
+pub const MYSQL_TYPE_NEWDECIMAL: u8 = 246u8
+pub const MYSQL_TYPE_ENUM: u8 = 247u8
+pub const MYSQL_TYPE_SET: u8 = 248u8
+pub const MYSQL_TYPE_TINY_BLOB: u8 = 249u8
+pub const MYSQL_TYPE_MEDIUM_BLOB: u8 = 250u8
+pub const MYSQL_TYPE_LONG_BLOB: u8 = 251u8
+pub const MYSQL_TYPE_BLOB: u8 = 252u8
+pub const MYSQL_TYPE_VAR_STRING: u8 = 253u8
+pub const MYSQL_TYPE_STRING: u8 = 254u8
+pub const MYSQL_TYPE_GEOMETRY: u8 = 255u8
+
+// ---- Column flags ----
+pub const NOT_NULL_FLAG: u16 = 1u16
+pub const PRI_KEY_FLAG: u16 = 2u16
+pub const UNIQUE_KEY_FLAG: u16 = 4u16
+pub const MULTIPLE_KEY_FLAG: u16 = 8u16
+pub const BLOB_FLAG: u16 = 16u16
+pub const UNSIGNED_FLAG: u16 = 32u16
+pub const ZEROFILL_FLAG: u16 = 64u16
+pub const BINARY_FLAG: u16 = 128u16
+pub const ENUM_FLAG: u16 = 256u16
+pub const AUTO_INCREMENT_FLAG: u16 = 512u16
+pub const TIMESTAMP_FLAG: u16 = 1024u16
+pub const SET_FLAG: u16 = 2048u16
+pub const NO_DEFAULT_VALUE_FLAG: u16 = 4096u16
+pub const ON_UPDATE_NOW_FLAG: u16 = 8192u16
+pub const NUM_FLAG: u16 = 32768u16
+
+// ---- Commands (COM_*) ----
+pub const COM_SLEEP: u8 = 0u8
+pub const COM_QUIT: u8 = 1u8
+pub const COM_INIT_DB: u8 = 2u8
+pub const COM_QUERY: u8 = 3u8
+pub const COM_FIELD_LIST: u8 = 4u8
+pub const COM_CREATE_DB: u8 = 5u8
+pub const COM_DROP_DB: u8 = 6u8
+pub const COM_REFRESH: u8 = 7u8
+pub const COM_SHUTDOWN: u8 = 8u8
+pub const COM_STATISTICS: u8 = 9u8
+pub const COM_PROCESS_INFO: u8 = 10u8
+pub const COM_PROCESS_KILL: u8 = 12u8
+pub const COM_DEBUG: u8 = 13u8
+pub const COM_PING: u8 = 14u8
+pub const COM_CHANGE_USER: u8 = 17u8
+pub const COM_STMT_PREPARE: u8 = 22u8
+pub const COM_STMT_EXECUTE: u8 = 23u8
+pub const COM_STMT_SEND_LONG_DATA: u8 = 24u8
+pub const COM_STMT_CLOSE: u8 = 25u8
+pub const COM_STMT_RESET: u8 = 26u8
+pub const COM_SET_OPTION: u8 = 27u8
+pub const COM_STMT_FETCH: u8 = 28u8
+pub const COM_RESET_CONNECTION: u8 = 31u8
+
+/// Protocol version reported by this client (`mysqli::$protocol_version`).
+pub const PROTOCOL_VERSION: u64 = 10u64
+
+/// Client library version string (`mysqli::$client_info`).
+pub const CLIENT_INFO: str = "Bloody MySQL 0.1.0 (Blood)"
+
+/// Client library version number (`mysqli::$client_version`).
+pub const CLIENT_VERSION: u64 = 100u64
+
+/// Largest payload of one physical packet before splitting.
+pub const MAX_PHYSICAL_PACKET: u64 = 0x00ff_ffffu64
+
+// ---- Character sets ----
+
+/// Resolve a charset/collation name pair to the numeric collation id sent in
+/// the handshake response. Empty collation selects the charset default.
+/// Unknown names fail with `Error.Config` (use `SET NAMES` after connect for
+/// exotic collations, or pass a known collation name here).
+pub fn charset_id(charset: str, collation: str) -> u16 fails { Error } {
+    let name: str = if collation.is_empty() { charset } else { collation }
+    let id: u16 = lookup_collation(name)
+    if id != 0u16 { return id }
+    // Charset defaults when only the charset was named.
+    if collation.is_empty() {
+        let dflt: u16 = lookup_collation(default_collation(charset))
+        if dflt != 0u16 { return dflt }
+    }
+    fail Error.Config("unknown charset/collation: ${name}")
+}
+
+priv fn default_collation(charset: str) -> str {
+    if charset == "utf8mb4" { "utf8mb4_0900_ai_ci" }
+    else if charset == "utf8" || charset == "utf8mb3" { "utf8_general_ci" }
+    else if charset == "latin1" { "latin1_swedish_ci" }
+    else if charset == "ascii" { "ascii_general_ci" }
+    else if charset == "binary" { "binary" }
+    else if charset == "utf16" { "utf16_general_ci" }
+    else if charset == "utf32" { "utf32_general_ci" }
+    else if charset == "ucs2" { "ucs2_general_ci" }
+    else if charset == "gbk" { "gbk_chinese_ci" }
+    else if charset == "sjis" { "sjis_japanese_ci" }
+    else if charset == "euckr" { "euckr_korean_ci" }
+    else if charset == "latin2" { "latin2_general_ci" }
+    else if charset == "cp1251" { "cp1251_general_ci" }
+    else if charset == "cp1250" { "cp1250_general_ci" }
+    else { "" }
+}
+
+priv fn lookup_collation(name: str) -> u16 {
+    // Common collations (MySQL 8 / MariaDB ids agree for these).
+    if name == "big5_chinese_ci" { 1u16 }
+    else if name == "latin2_czech_cs" { 2u16 }
+    else if name == "dec8_swedish_ci" { 3u16 }
+    else if name == "cp850_general_ci" { 4u16 }
+    else if name == "latin1_german1_ci" { 5u16 }
+    else if name == "hp8_english_ci" { 6u16 }
+    else if name == "koi8r_general_ci" { 7u16 }
+    else if name == "latin1_swedish_ci" { 8u16 }
+    else if name == "latin2_general_ci" { 9u16 }
+    else if name == "swe7_swedish_ci" { 10u16 }
+    else if name == "ascii_general_ci" { 11u16 }
+    else if name == "ujis_japanese_ci" { 12u16 }
+    else if name == "sjis_japanese_ci" { 13u16 }
+    else if name == "cp1251_bulgarian_ci" { 14u16 }
+    else if name == "latin1_danish_ci" { 15u16 }
+    else if name == "hebrew_general_ci" { 16u16 }
+    else if name == "tis620_thai_ci" { 18u16 }
+    else if name == "euckr_korean_ci" { 19u16 }
+    else if name == "latin7_estonian_cs" { 20u16 }
+    else if name == "latin2_hungarian_ci" { 21u16 }
+    else if name == "koi8u_general_ci" { 22u16 }
+    else if name == "cp1251_ukrainian_ci" { 23u16 }
+    else if name == "gb2312_chinese_ci" { 24u16 }
+    else if name == "greek_general_ci" { 25u16 }
+    else if name == "cp1250_general_ci" { 26u16 }
+    else if name == "latin2_croatian_ci" { 27u16 }
+    else if name == "gbk_chinese_ci" { 28u16 }
+    else if name == "cp1257_lithuanian_ci" { 29u16 }
+    else if name == "latin5_turkish_ci" { 30u16 }
+    else if name == "latin1_german2_ci" { 31u16 }
+    else if name == "armscii8_general_ci" { 32u16 }
+    else if name == "utf8_general_ci" || name == "utf8mb3_general_ci" { 33u16 }
+    else if name == "cp1250_czech_cs" { 34u16 }
+    else if name == "ucs2_general_ci" { 35u16 }
+    else if name == "cp866_general_ci" { 36u16 }
+    else if name == "keybcs2_general_ci" { 37u16 }
+    else if name == "macce_general_ci" { 38u16 }
+    else if name == "macroman_general_ci" { 39u16 }
+    else if name == "cp852_general_ci" { 40u16 }
+    else if name == "latin7_general_ci" { 41u16 }
+    else if name == "latin7_general_cs" { 42u16 }
+    else if name == "macce_bin" { 43u16 }
+    else if name == "cp1250_croatian_ci" { 44u16 }
+    else if name == "utf8mb4_general_ci" { 45u16 }
+    else if name == "utf8mb4_bin" { 46u16 }
+    else if name == "latin1_bin" { 47u16 }
+    else if name == "latin1_general_ci" { 48u16 }
+    else if name == "latin1_general_cs" { 49u16 }
+    else if name == "cp1251_bin" { 50u16 }
+    else if name == "cp1251_general_ci" { 51u16 }
+    else if name == "cp1251_general_cs" { 52u16 }
+    else if name == "macroman_bin" { 53u16 }
+    else if name == "utf16_general_ci" { 54u16 }
+    else if name == "utf16_bin" { 55u16 }
+    else if name == "utf16le_general_ci" { 56u16 }
+    else if name == "cp1256_general_ci" { 57u16 }
+    else if name == "cp1257_bin" { 58u16 }
+    else if name == "cp1257_general_ci" { 59u16 }
+    else if name == "utf32_general_ci" { 60u16 }
+    else if name == "utf32_bin" { 61u16 }
+    else if name == "utf16le_bin" { 62u16 }
+    else if name == "binary" { 63u16 }
+    else if name == "armscii8_bin" { 64u16 }
+    else if name == "ascii_bin" { 65u16 }
+    else if name == "cp1250_bin" { 66u16 }
+    else if name == "cp1256_bin" { 67u16 }
+    else if name == "cp866_bin" { 68u16 }
+    else if name == "dec8_bin" { 69u16 }
+    else if name == "greek_bin" { 70u16 }
+    else if name == "hebrew_bin" { 71u16 }
+    else if name == "hp8_bin" { 72u16 }
+    else if name == "keybcs2_bin" { 73u16 }
+    else if name == "koi8r_bin" { 74u16 }
+    else if name == "koi8u_bin" { 75u16 }
+    else if name == "utf8_tolower_ci" || name == "utf8mb3_tolower_ci" { 76u16 }
+    else if name == "latin2_bin" { 77u16 }
+    else if name == "latin5_bin" { 78u16 }
+    else if name == "latin7_bin" { 79u16 }
+    else if name == "cp850_bin" { 80u16 }
+    else if name == "cp852_bin" { 81u16 }
+    else if name == "swe7_bin" { 82u16 }
+    else if name == "utf8_bin" || name == "utf8mb3_bin" { 83u16 }
+    else if name == "big5_bin" { 84u16 }
+    else if name == "euckr_bin" { 85u16 }
+    else if name == "gb2312_bin" { 86u16 }
+    else if name == "gbk_bin" { 87u16 }
+    else if name == "sjis_bin" { 88u16 }
+    else if name == "tis620_bin" { 89u16 }
+    else if name == "ucs2_bin" { 90u16 }
+    else if name == "ujis_bin" { 91u16 }
+    else if name == "utf8mb4_unicode_ci" { 224u16 }
+    else if name == "utf8mb4_icelandic_ci" { 225u16 }
+    else if name == "utf8mb4_latvian_ci" { 226u16 }
+    else if name == "utf8mb4_romanian_ci" { 227u16 }
+    else if name == "utf8mb4_slovenian_ci" { 228u16 }
+    else if name == "utf8mb4_polish_ci" { 229u16 }
+    else if name == "utf8mb4_estonian_ci" { 230u16 }
+    else if name == "utf8mb4_spanish_ci" { 231u16 }
+    else if name == "utf8mb4_swedish_ci" { 232u16 }
+    else if name == "utf8mb4_turkish_ci" { 233u16 }
+    else if name == "utf8mb4_czech_ci" { 234u16 }
+    else if name == "utf8mb4_danish_ci" { 235u16 }
+    else if name == "utf8mb4_lithuanian_ci" { 236u16 }
+    else if name == "utf8mb4_slovak_ci" { 237u16 }
+    else if name == "utf8mb4_spanish2_ci" { 238u16 }
+    else if name == "utf8mb4_roman_ci" { 239u16 }
+    else if name == "utf8mb4_persian_ci" { 240u16 }
+    else if name == "utf8mb4_esperanto_ci" { 241u16 }
+    else if name == "utf8mb4_hungarian_ci" { 242u16 }
+    else if name == "utf8mb4_sinhala_ci" { 243u16 }
+    else if name == "utf8mb4_german2_ci" { 244u16 }
+    else if name == "utf8mb4_croatian_ci" { 245u16 }
+    else if name == "utf8mb4_unicode_520_ci" { 246u16 }
+    else if name == "utf8mb4_vietnamese_ci" { 247u16 }
+    else if name == "utf8mb4_general_cs" { 248u16 }
+    else if name == "utf8mb4_0900_ai_ci" { 255u16 }
+    else if name == "utf8mb4_de_pb_0900_ai_ci" { 256u16 }
+    else if name == "utf8mb4_is_0900_ai_ci" { 257u16 }
+    else if name == "utf8mb4_lv_0900_ai_ci" { 258u16 }
+    else if name == "utf8mb4_ro_0900_ai_ci" { 259u16 }
+    else if name == "utf8mb4_sl_0900_ai_ci" { 260u16 }
+    else if name == "utf8mb4_pl_0900_ai_ci" { 261u16 }
+    else if name == "utf8mb4_et_0900_ai_ci" { 262u16 }
+    else if name == "utf8mb4_es_0900_ai_ci" { 263u16 }
+    else if name == "utf8mb4_sv_0900_ai_ci" { 264u16 }
+    else if name == "utf8mb4_tr_0900_ai_ci" { 265u16 }
+    else if name == "utf8mb4_cs_0900_ai_ci" { 266u16 }
+    else if name == "utf8mb4_da_0900_ai_ci" { 267u16 }
+    else if name == "utf8mb4_lt_0900_ai_ci" { 268u16 }
+    else if name == "utf8mb4_sk_0900_ai_ci" { 269u16 }
+    else if name == "utf8mb4_es_trad_0900_ai_ci" { 270u16 }
+    else if name == "utf8mb4_la_0900_ai_ci" { 271u16 }
+    else if name == "utf8mb4_eo_0900_ai_ci" { 272u16 }
+    else if name == "utf8mb4_hu_0900_ai_ci" { 273u16 }
+    else if name == "utf8mb4_hr_0900_ai_ci" { 274u16 }
+    else if name == "utf8mb4_vi_0900_ai_ci" { 275u16 }
+    else if name == "utf8mb4_0900_as_cs" { 305u16 }
+    else if name == "utf8mb4_0900_bin" { 309u16 }
+    else { 0u16 }
+}
+
+/// Name for a numeric collation id, when known (inverse of `charset_id`
+/// for the ids this package emits).
+pub fn collation_name(id: u16) -> str {
+    if id == 255u16 { "utf8mb4_0900_ai_ci" }
+    else if id == 45u16 { "utf8mb4_general_ci" }
+    else if id == 46u16 { "utf8mb4_bin" }
+    else if id == 224u16 { "utf8mb4_unicode_ci" }
+    else if id == 33u16 { "utf8_general_ci" }
+    else if id == 83u16 { "utf8_bin" }
+    else if id == 8u16 { "latin1_swedish_ci" }
+    else if id == 47u16 { "latin1_bin" }
+    else if id == 11u16 { "ascii_general_ci" }
+    else if id == 63u16 { "binary" }
+    else { "" }
+}
+
+// ---- Length-encoded integers / strings ----
+
+/// Append `v` as a MySQL length-encoded integer.
+pub fn push_lenenc_int(mut out: std.bytes.Bytes, v: u64) {
+    if v < 251u64 {
+        out.push_byte(v.to_u8())
+    } else if v < 65536u64 {
+        out.push_byte(0xfcu8)
+        out.push_u16_le(v.to_u16())
+    } else if v < 16777216u64 {
+        out.push_byte(0xfdu8)
+        out.push_byte((v & 0xffu64).to_u8())
+        out.push_byte(((v >> 8u64) & 0xffu64).to_u8())
+        out.push_byte(((v >> 16u64) & 0xffu64).to_u8())
+    } else {
+        out.push_byte(0xfeu8)
+        out.push_u64_le(v)
+    }
+}
+
+/// Append `data` as a length-encoded string.
+pub fn push_lenenc_str(mut out: std.bytes.Bytes, data: [u8]) {
+    push_lenenc_int(mut out, data.len())
+    out.push_bytes(data)
+}
+
+/// Bounds-checked cursor over one packet payload.
+pub struct Reader {
+    pub data: Vec<u8>,
+    pub pos: u64 = 0u64,
+}
+
+pub fn Reader.new(move data: Vec<u8>) -> Reader { Reader { data } }
+
+pub fn Reader.remaining(r: Reader) -> u64 {
+    if r.pos >= r.data.len() { 0u64 } else { r.data.len() - r.pos }
+}
+
+pub fn Reader.eof(r: Reader) -> bool { r.pos >= r.data.len() }
+
+pub fn Reader.peek(r: Reader) -> Option<u8> {
+    if r.pos < r.data.len() { Option.Some(r.data[r.pos]) } else { Option.None }
+}
+
+pub fn Reader.u8(mut r: Reader) -> u8 fails { Error } {
+    if r.pos >= r.data.len() { fail Error.Protocol("unexpected end of packet") }
+    let v: u8 = r.data[r.pos]
+    r.pos += 1u64
+    v
+}
+
+pub fn Reader.take(mut r: Reader, n: u64) -> Vec<u8> fails { Error } {
+    if r.remaining() < n { fail Error.Protocol("unexpected end of packet") }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(r.data.view_of()[r.pos..r.pos + n])
+    r.pos += n
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Reader.skip(mut r: Reader, n: u64) fails { Error } {
+    if r.remaining() < n { fail Error.Protocol("unexpected end of packet") }
+    r.pos += n
+}
+
+pub fn Reader.u16_le(mut r: Reader) -> u16 fails { Error } {
+    let b: Vec<u8> = r.take(2u64)?
+    b[0].to_u16() | (b[1].to_u16() << 8u16)
+}
+
+pub fn Reader.u24_le(mut r: Reader) -> u32 fails { Error } {
+    let b: Vec<u8> = r.take(3u64)?
+    b[0].to_u32() | (b[1].to_u32() << 8u32) | (b[2].to_u32() << 16u32)
+}
+
+pub fn Reader.u32_le(mut r: Reader) -> u32 fails { Error } {
+    let b: Vec<u8> = r.take(4u64)?
+    b[0].to_u32() | (b[1].to_u32() << 8u32) | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)
+}
+
+pub fn Reader.u64_le(mut r: Reader) -> u64 fails { Error } {
+    let b: Vec<u8> = r.take(8u64)?
+    let v: u64 = 0u64
+    for i in 0u64..8u64 {
+        v = v | (b[i].to_u64() << (i * 8u64))
+    }
+    v
+}
+
+/// Read a length-encoded integer; `0xFB` (NULL) yields `None`.
+pub fn Reader.lenenc_int(mut r: Reader) -> Option<u64> fails { Error } {
+    let first: u8 = r.u8()?
+    if first < 0xfbu8 { Option.Some(first.to_u64()) }
+    else if first == 0xfbu8 { Option.None }
+    else if first == 0xfcu8 { Option.Some(r.u16_le()?.to_u64()) }
+    else if first == 0xfdu8 { Option.Some(r.u24_le()?.to_u64()) }
+    else { Option.Some(r.u64_le()?) }
+}
+
+/// Read a length-encoded string; `0xFB` (NULL) yields `None`.
+pub fn Reader.lenenc_bytes(mut r: Reader) -> Option<Vec<u8>> fails { Error } {
+    match r.lenenc_int()? {
+        Option.None => Option.None,
+        Option.Some(n) => Option.Some(r.take(n)?),
+    }
+}
+
+/// Read a NUL-terminated string (bytes before the NUL).
+pub fn Reader.nul_bytes(mut r: Reader) -> Vec<u8> fails { Error } {
+    let start: u64 = r.pos
+    while r.pos < r.data.len() && r.data[r.pos] != 0u8 {
+        r.pos += 1u64
+    }
+    if r.pos >= r.data.len() { fail Error.Protocol("unterminated NUL string") }
+    let out = std.bytes.Bytes.with_capacity(r.pos - start)
+    out.push_bytes(r.data.view_of()[start..r.pos])
+    r.pos += 1u64
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Read the rest of the packet.
+pub fn Reader.rest(mut r: Reader) -> Vec<u8> {
+    let n: u64 = r.remaining()
+    let out = std.bytes.Bytes.with_capacity(n)
+    if n > 0u64 { out.push_bytes(r.data.view_of()[r.pos..r.data.len()]) }
+    r.pos = r.data.len()
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode bytes as UTF-8, lossy on invalid sequences (server messages and
+/// text cells in non-UTF8 charsets must not crash the client).
+pub fn lossy_str(data: [u8]) -> str { std.text.from_utf8_lossy(data) }
+
+// ---- Packet framing ----
+
+/// Frame `payload` as one logical packet starting at sequence `seq`,
+/// splitting into `0xFFFFFF`-byte physical packets as the protocol requires.
+/// Returns the framed bytes and the next sequence number.
+pub fn frame_packet(payload: [u8], seq: u8) -> (Vec<u8>, u8) {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 4u64)
+    let at: u64 = 0u64
+    let cur: u8 = seq
+    while true {
+        let chunk: u64 = if payload.len() - at > MAX_PHYSICAL_PACKET {
+            MAX_PHYSICAL_PACKET
+        } else {
+            payload.len() - at
+        }
+        out.push_byte((chunk & 0xffu64).to_u8())
+        out.push_byte(((chunk >> 8u64) & 0xffu64).to_u8())
+        out.push_byte(((chunk >> 16u64) & 0xffu64).to_u8())
+        out.push_byte(cur)
+        cur = cur.wrapping_add(1u8)
+        if chunk > 0u64 { out.push_bytes(payload[at..at + chunk]) }
+        at += chunk
+        if chunk < MAX_PHYSICAL_PACKET { break }
+        if at >= payload.len() {
+            // Exact multiple: a trailing empty packet terminates the message.
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(cur)
+            cur = cur.wrapping_add(1u8)
+            break
+        }
+    }
+    (std.bytes.Bytes.into_vec(move out), cur)
+}
+
+// ---- Handshake ----
+
+/// Parsed server handshake (protocol 10).
+@derive(Eq, Show)
+pub struct Handshake {
+    pub protocol_version: u8 = 0u8,
+    pub server_version: str = "",
+    pub connection_id: u32 = 0u32,
+    /// Auth-plugin data (scramble/nonce), trailing NUL stripped.
+    pub auth_data: Vec<u8> = [],
+    pub capability_flags: u32 = 0u32,
+    pub charset: u8 = 0u8,
+    pub status_flags: u16 = 0u16,
+    pub auth_plugin_name: str = "",
+}
+
+/// Parse a handshake packet payload. An ERR packet payload fails with
+/// `Error.Server` (server refusing the connection before auth).
+pub fn parse_handshake(move payload: Vec<u8>) -> Handshake fails { Error } {
+    if payload.len() > 0u64 && payload[0] == 0xffu8 {
+        fail Error.Server(parse_err_packet(payload)?)
+    }
+    let r: Reader = Reader.new(move payload)
+    let hs: Handshake = .{ }
+    hs.protocol_version = r.u8()?
+    if hs.protocol_version != 10u8 {
+        fail Error.Protocol("unsupported protocol version ${hs.protocol_version}")
+    }
+    hs.server_version = lossy_str(r.nul_bytes()?.view_of())
+    hs.connection_id = r.u32_le()?
+    let part1: Vec<u8> = r.take(8u64)?
+    r.skip(1u64)? // filler
+    let cap_low: u32 = r.u16_le()?.to_u32()
+    hs.capability_flags = cap_low
+    if r.eof() {
+        hs.auth_data = part1
+        return hs
+    }
+    hs.charset = r.u8()?
+    hs.status_flags = r.u16_le()?
+    let cap_high: u32 = r.u16_le()?.to_u32()
+    hs.capability_flags = cap_low | (cap_high << 16u32)
+    let auth_len: u64 = r.u8()?.to_u64()
+    r.skip(10u64)? // reserved
+    let part2_len: u64 = if hs.capability_flags & CLIENT_SECURE_CONNECTION != 0u32 {
+        let want: u64 = if auth_len > 21u64 { auth_len - 8u64 } else { 13u64 }
+        if want < 13u64 { 13u64 } else { want }
+    } else { 0u64 }
+    let part2: Vec<u8> = if part2_len > 0u64 {
+        let avail: u64 = r.remaining()
+        r.take(if part2_len < avail { part2_len } else { avail })?
+    } else { [] }
+    let auth = std.bytes.Bytes.with_capacity(part1.len() + part2.len())
+    auth.push_bytes(part1.view_of())
+    auth.push_bytes(part2.view_of())
+    let auth_vec: Vec<u8> = std.bytes.Bytes.into_vec(move auth)
+    // Strip trailing NUL padding from the scramble.
+    while auth_vec.len() > 0u64 && auth_vec[auth_vec.len() - 1u64] == 0u8 {
+        let _ = auth_vec.pop() ?? 0u8
+    }
+    hs.auth_data = move auth_vec
+    if hs.capability_flags & CLIENT_PLUGIN_AUTH != 0u32 && !r.eof() {
+        let name_bytes: Vec<u8> = r.nul_bytes() ?? r.rest()
+        hs.auth_plugin_name = lossy_str(name_bytes.view_of())
+    }
+    hs
+}
+
+// ---- OK / ERR / EOF ----
+
+/// Parsed OK packet (also used for EOF-as-OK under `CLIENT_DEPRECATE_EOF`,
+/// which this client does not advertise; EOF is parsed separately).
+@derive(Eq, Show)
+pub struct OkPacket {
+    pub affected_rows: u64 = 0u64,
+    pub insert_id: u64 = 0u64,
+    pub status_flags: u16 = 0u16,
+    pub warning_count: u16 = 0u16,
+    pub info: str = "",
+}
+
+/// Parse an OK packet payload (first byte `0x00`, or `0xFE` EOF-style).
+pub fn parse_ok_packet(move payload: Vec<u8>) -> OkPacket fails { Error } {
+    let r: Reader = Reader.new(move payload)
+    let head: u8 = r.u8()?
+    if head != 0x00u8 && head != 0xfeu8 {
+        fail Error.Protocol("expected OK packet, got header ${head}")
+    }
+    let ok: OkPacket = .{ }
+    ok.affected_rows = r.lenenc_int()? ?? 0u64
+    ok.insert_id = r.lenenc_int()? ?? 0u64
+    if r.remaining() >= 4u64 {
+        ok.status_flags = r.u16_le()?
+        ok.warning_count = r.u16_le()?
+    }
+    if !r.eof() {
+        ok.info = lossy_str(r.rest().view_of())
+    }
+    ok
+}
+
+/// Parse an ERR packet payload (first byte `0xFF`).
+pub fn parse_err_packet(move payload: Vec<u8>) -> ServerError fails { Error } {
+    let r: Reader = Reader.new(move payload)
+    let head: u8 = r.u8()?
+    if head != 0xffu8 {
+        fail Error.Protocol("expected ERR packet, got header ${head}")
+    }
+    let err: ServerError = .{ }
+    err.code = r.u16_le()?
+    if r.remaining() >= 6u64 && r.peek() == Option.Some(35u8) {
+        r.skip(1u64)?
+        err.sqlstate = lossy_str(r.take(5u64)?.view_of())
+    }
+    err.message = lossy_str(r.rest().view_of())
+    err
+}
+
+/// Parsed EOF packet.
+@derive(Copy, Eq, Show)
+pub struct EofPacket {
+    pub warning_count: u16 = 0u16,
+    pub status_flags: u16 = 0u16,
+}
+
+/// Whether a payload is an EOF packet (`0xFE` and shorter than 9 bytes).
+pub fn is_eof_packet(payload: [u8]) -> bool {
+    payload.len() > 0u64 && payload.len() < 9u64 && payload[0] == 0xfeu8
+}
+
+/// Parse an EOF packet payload.
+pub fn parse_eof_packet(move payload: Vec<u8>) -> EofPacket fails { Error } {
+    let r: Reader = Reader.new(move payload)
+    let head: u8 = r.u8()?
+    if head != 0xfeu8 { fail Error.Protocol("expected EOF packet") }
+    let eof: EofPacket = .{ }
+    if r.remaining() >= 4u64 {
+        eof.warning_count = r.u16_le()?
+        eof.status_flags = r.u16_le()?
+    }
+    eof
+}
+
+// ---- Column definitions ----
+
+/// One result-set column definition (PHP `mysqli_fetch_field` object).
+@derive(Eq, Show)
+pub struct Column {
+    pub catalog: str = "",
+    pub schema: str = "",
+    pub table: str = "",
+    pub org_table: str = "",
+    pub name: str = "",
+    pub org_name: str = "",
+    pub charset: u16 = 0u16,
+    pub column_length: u32 = 0u32,
+    pub column_type: u8 = 0u8,
+    pub flags: u16 = 0u16,
+    pub decimals: u8 = 0u8,
+}
+
+/// Whether the column is unsigned (`UNSIGNED_FLAG`).
+pub fn Column.is_unsigned(c: Column) -> bool { c.flags & UNSIGNED_FLAG != 0u16 }
+
+/// Whether the column is binary-collated (charset 63) or a blob type.
+pub fn Column.is_binary(c: Column) -> bool {
+    c.charset == 63u16 || c.flags & BLOB_FLAG != 0u16
+}
+
+/// Parse one column-definition packet payload.
+pub fn parse_column_def(move payload: Vec<u8>) -> Column fails { Error } {
+    let r: Reader = Reader.new(move payload)
+    let col: Column = .{ }
+    col.catalog = lossy_str((r.lenenc_bytes()? ?? []).view_of())
+    col.schema = lossy_str((r.lenenc_bytes()? ?? []).view_of())
+    col.table = lossy_str((r.lenenc_bytes()? ?? []).view_of())
+    col.org_table = lossy_str((r.lenenc_bytes()? ?? []).view_of())
+    col.name = lossy_str((r.lenenc_bytes()? ?? []).view_of())
+    col.org_name = lossy_str((r.lenenc_bytes()? ?? []).view_of())
+    let fixed_len: u64 = r.lenenc_int()? ?? 0u64
+    if fixed_len < 12u64 {
+        fail Error.Protocol("column definition fixed length ${fixed_len} < 12")
+    }
+    col.charset = r.u16_le()?
+    col.column_length = r.u32_le()?
+    col.column_type = r.u8()?
+    col.flags = r.u16_le()?
+    col.decimals = r.u8()?
+    col
+}
+
+// ---- Authentication scrambles ----
+
+priv fn xor_bytes(a: [u8], b: [u8]) -> Vec<u8> {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(a[i] ^ b[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `mysql_native_password` auth response:
+/// `SHA1(password) XOR SHA1(nonce + SHA1(SHA1(password)))`.
+/// Empty password yields an empty response.
+pub fn native_password_scramble(password: [u8], nonce: [u8]) -> Vec<u8> {
+    if password.len() == 0u64 { return [] }
+    let stage1: [u8; 20] = std.crypto.sha1(password)
+    let stage2: [u8; 20] = std.crypto.sha1(stage1[0..20])
+    let buf = std.bytes.Bytes.with_capacity(nonce.len() + 20u64)
+    buf.push_bytes(nonce)
+    buf.push_bytes(stage2[0..20])
+    let stage3: [u8; 20] = std.crypto.sha1(buf.view_of())
+    xor_bytes(stage1[0..20], stage3[0..20])
+}
+
+/// `caching_sha2_password` fast-auth scramble:
+/// `SHA256(password) XOR SHA256(SHA256(SHA256(password)) + nonce)`.
+/// Empty password yields an empty response.
+pub fn caching_sha2_scramble(password: [u8], nonce: [u8]) -> Vec<u8> {
+    if password.len() == 0u64 { return [] }
+    let digest1: [u8; 32] = std.crypto.sha256(password)
+    let digest2: [u8; 32] = std.crypto.sha256(digest1[0..32])
+    let buf = std.bytes.Bytes.with_capacity(32u64 + nonce.len())
+    buf.push_bytes(digest2[0..32])
+    buf.push_bytes(nonce)
+    let digest3: [u8; 32] = std.crypto.sha256(buf.view_of())
+    xor_bytes(digest1[0..32], digest3[0..32])
+}
+
+/// XOR-obfuscate `password + NUL` with the nonce cycled — the input to RSA
+/// encryption in full authentication (also the clear-password form is the
+/// plain `password + NUL` over TLS).
+pub fn xor_password_with_nonce(password: [u8], nonce: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(password.len() + 1u64)
+    if nonce.len() == 0u64 {
+        out.push_bytes(password)
+        out.push_byte(0u8)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    for i in 0u64..password.len() + 1u64 {
+        let p: u8 = if i < password.len() { password[i] } else { 0u8 }
+        out.push_byte(p ^ nonce[i % nonce.len()])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---- Escaping ----
+
+/// Escape a string for inclusion in a quoted SQL literal, following
+/// `mysqli_real_escape_string` rules for UTF-8-safe charsets
+/// (NUL, LF, CR, backslash, quote, double-quote, Ctrl-Z).
+///
+/// Prefer prepared statements; this exists for the rare literal case and
+/// for PHP-mapping completeness. Not safe for multibyte charsets where
+/// `0x5C` can be a trail byte (GBK/Big5/SJIS) — use prepared statements
+/// there, exactly as PHP's own documentation warns.
+pub fn escape_string(s: str) -> str {
+    let out: str = ""
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 0u8 { out.push("\\0") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\'' { out.push("\\'") }
+        else if c == '"' { out.push("\\\"") }
+        else if c == 26u8 { out.push("\\Z") }
+        else {
+            let b: [u8; 1] = [c]
+            out.push(std.text.from_utf8_lossy(b[0..1]))
+        }
+    }
+    out
+}
+
+/// Quote an identifier with backticks, doubling embedded backticks.
+pub fn quote_ident(name: str) -> str {
+    let out: str = "`"
+    out.push(name.replace("`", "``"))
+    out.push("`")
+    out
+}

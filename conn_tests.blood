@@ -1,0 +1,214 @@
+/// Fake-wire-server integration test: a scripted MySQL server on loopback
+/// speaking just enough protocol to exercise connect/auth/query/ping/quit
+/// through the real socket transport.
+namespace bloody_mysql
+
+priv fn srv_read_exact(fd: std.os.Fd, n: u64) -> Vec<u8>
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < n {
+        let got: u64 = std.sys.Net.recv_upto(fd, mut buf, n - buf.len())?
+        if got == 0u64 { break }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn srv_read_packet(fd: std.os.Fd) -> Vec<u8>
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let header: Vec<u8> = srv_read_exact(fd, 4u64)?
+    if header.len() < 4u64 { return [] }
+    let len: u64 = header[0].to_u64() | (header[1].to_u64() << 8u64)
+        | (header[2].to_u64() << 16u64)
+    srv_read_exact(fd, len)?
+}
+
+priv fn srv_send_packet(fd: std.os.Fd, payload: [u8], seq: u8)
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let (framed, _next): (Vec<u8>, u8) = frame_packet(payload, seq)
+    std.sys.Net.send(fd, framed.view_of())?
+}
+
+priv fn srv_handshake() -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(10u8)
+    payload.push_str("10.11.14-MariaDB")
+    payload.push_byte(0u8)
+    payload.push_u32_le(7u32)
+    payload.push_bytes(b"12345678")
+    payload.push_byte(0u8)
+    let caps: u32 = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH
+        | CLIENT_CONNECT_WITH_DB | CLIENT_MULTI_RESULTS | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+        | CLIENT_CONNECT_ATTRS | CLIENT_MULTI_STATEMENTS | CLIENT_PS_MULTI_RESULTS
+        | CLIENT_TRANSACTIONS | CLIENT_LONG_PASSWORD | CLIENT_LONG_FLAG
+    payload.push_u16_le((caps & 0xffffu32).to_u16())
+    payload.push_byte(45u8)
+    payload.push_u16_le(SERVER_STATUS_AUTOCOMMIT)
+    payload.push_u16_le((caps >> 16u32).to_u16())
+    payload.push_byte(21u8)
+    for _i in 0u64..10u64 { payload.push_byte(0u8) }
+    payload.push_bytes(b"901234567890")
+    payload.push_byte(0u8)
+    payload.push_str("mysql_native_password")
+    payload.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move payload)
+}
+
+priv fn srv_ok(affected: u64, insert_id: u64) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(0u8)
+    push_lenenc_int(mut payload, affected)
+    push_lenenc_int(mut payload, insert_id)
+    payload.push_u16_le(SERVER_STATUS_AUTOCOMMIT)
+    payload.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move payload)
+}
+
+priv fn srv_eof() -> Vec<u8> {
+    [0xfeu8, 0u8, 0u8, 2u8, 0u8].to_vec()
+}
+
+priv fn srv_column(name: str, type_code: u8) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    push_lenenc_str(mut payload, b"def")
+    push_lenenc_str(mut payload, b"")
+    push_lenenc_str(mut payload, b"")
+    push_lenenc_str(mut payload, b"")
+    push_lenenc_str(mut payload, std.bytes.of_str(name).view_of())
+    push_lenenc_str(mut payload, std.bytes.of_str(name).view_of())
+    push_lenenc_int(mut payload, 12u64)
+    payload.push_u16_le(255u16)
+    payload.push_u32_le(20u32)
+    payload.push_byte(type_code)
+    payload.push_u16_le(0u16)
+    payload.push_byte(0u8)
+    payload.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move payload)
+}
+
+/// Scripted server: returns a log of command bytes it received.
+priv fn fake_server(move listener: std.os.Fd) -> str
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let log: str = ""
+    let accepted: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.accept(listener)?)
+    } catch { err => .Err(err) }
+    std.sys.Net.close_quiet(move listener)
+    let fd: std.os.Fd = match move accepted {
+        .Ok(f) => move f,
+        .Err(e) => fail e,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    srv_send_packet(fd, srv_handshake().view_of(), 0u8)?
+    let _auth: Vec<u8> = srv_read_packet(fd)?
+    srv_send_packet(fd, srv_ok(0u64, 0u64).view_of(), 2u8)?
+    while true {
+        let cmd: Vec<u8> = srv_read_packet(fd)?
+        if cmd.is_empty() { break }
+        std.text.push_u64(mut log, cmd[0].to_u64())
+        log.push(",")
+        if cmd[0] == COM_QUIT { break }
+        if cmd[0] == COM_PING {
+            srv_send_packet(fd, srv_ok(0u64, 0u64).view_of(), 1u8)?
+        } else if cmd[0] == COM_QUERY {
+            // One column "n" (LONGLONG), one text row "42".
+            srv_send_packet(fd, [1u8], 1u8)?
+            srv_send_packet(fd, srv_column("n", MYSQL_TYPE_LONGLONG).view_of(), 2u8)?
+            srv_send_packet(fd, srv_eof().view_of(), 3u8)?
+            let row = std.bytes.Bytes.new()
+            push_lenenc_str(mut row, b"42")
+            srv_send_packet(fd, row.view_of(), 4u8)?
+            srv_send_packet(fd, srv_eof().view_of(), 5u8)?
+        } else {
+            srv_send_packet(fd, srv_ok(0u64, 0u64).view_of(), 1u8)?
+        }
+    }
+    log
+}
+
+priv fn drain_fd_channel(move ch: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    ch.close_drain { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+
+priv fn run_fake_client(cfg: Config) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { Error }
+{
+    let conn: Conn = connect(cfg)?
+    let res: Result<QueryResult, Error> = try {
+        .Ok(conn.query("SELECT 42 AS n")?)
+    } catch { err => .Err(err) }
+    let ping_res: Result<(), Error> = try {
+        conn.ping()?
+        .Ok(())
+    } catch { err => .Err(err) }
+    let info: str = conn.server_info()
+    let version: u64 = conn.server_version()
+    let tid: u32 = conn.thread_id()
+    conn.close()
+    let qr: QueryResult = match move res {
+        .Ok(q) => q,
+        .Err(e) => fail e,
+    }
+    if ping_res is .Err(e) { fail e }
+    assert qr.is_result_set
+    assert qr.num_rows() == 1u64
+    assert qr.rows[0].vals[0] == Value.Int(42i64)
+    assert qr.columns[0].name == "n"
+    "${info}|${version}|${tid}"
+}
+
+test "fake wire server connect query ping quit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4 })?
+        let port: u16 = std.sys.Net.local_port(listener) ?? 0u16
+        let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+        match ch.send(move listener) {
+            .Ok(()) => {},
+            .Err(e) => {
+                match move e {
+                    std.sync.SendError.Full { item } => std.sys.Net.close_quiet(move item),
+                    std.sync.SendError.Closed { item } => std.sys.Net.close_quiet(move item),
+                }
+                assert false
+            },
+        }
+        defer drain_fd_channel(move ch)
+        scope {
+            let server = fork {
+                let received: Result<std.os.Fd, std.sync.ChannelClosed> = try {
+                    .Ok(ch.recv()?)
+                } catch { err => .Err(err) }
+                match move received {
+                    .Ok(l) => try { fake_server(move l)? } catch { std.sys.IoError { .. } => "server-error" },
+                    .Err(_) => "",
+                }
+            }
+            let cfg: Config = Config {
+                host: "127.0.0.1",
+                port,
+                user: "alice",
+                password: "secret",
+                database: "shop",
+                ssl_mode: .Disable,
+                connect_timeout_ms: 5000u64,
+                read_timeout_ms: 5000u64,
+            }
+            let client_res: Result<str, Error> = try {
+                .Ok(run_fake_client(cfg)?)
+            } catch { err => .Err(err) }
+            let log: str = server.join_ok()
+            assert log == "3,14,1,"
+            match move client_res {
+                .Ok(summary) => assert summary == "10.11.14-MariaDB|101114|7",
+                .Err(e) => assert e.message() == "unreachable",
+            }
+        }
+    }
+}

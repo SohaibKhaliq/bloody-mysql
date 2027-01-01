@@ -1,0 +1,155 @@
+/// Bloody MySQL example + live integration check.
+///
+/// Usage: BLOODY_MYSQL_URL=mysql://user:pass@127.0.0.1:3306/db blood run basic.main
+/// Exercises connect/auth, text query, prepared statements, transactions,
+/// savepoints, multi-results, pool, and the sql.Db adapter. Prints PASS
+/// lines; exits non-zero on the first failure.
+namespace basic
+
+priv fn check(cond: bool, label: str) needs { std.sys.Stdio } {
+    if cond {
+        std.sys.Stdio.eprintln("PASS ${label}")
+    } else {
+        std.sys.Stdio.eprintln("FAIL ${label}")
+    }
+    assert cond
+}
+
+
+priv fn run_pool(cfg: bloody_mysql.Config)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls }
+    fails { bloody_mysql.Error }
+{
+    let pool: bloody_mysql.Pool = bloody_mysql.Pool.open(
+        bloody_mysql.PoolConfig { config: cfg.clone(), max_size: 2u64 })?
+    defer pool.close()
+    let pooled: bloody_mysql.Conn = pool.acquire()?
+    let res: Result<bloody_mysql.QueryResult, bloody_mysql.Error> = try {
+        .Ok(pooled.query("SELECT 7 AS seven")?)
+    } catch { err => .Err(err) }
+    pool.release(move pooled)
+    match move res {
+        .Ok(pr) => check(pr.rows[0].vals[0] == bloody_mysql.Value.Int(7i64), "pool query"),
+        .Err(e) => fail e,
+    }
+}
+
+
+priv fn run_adapter() needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    let out: sql.BatchOut = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query,
+        "SELECT 40 + 2 AS n", [], 0u64)?
+    match move out {
+        sql.BatchOut.Rows { rows } => {
+            check(rows.items[0].vals[0] == sql.int(42i64), "sql.Db query")
+        },
+        sql.BatchOut.Exec { .. } => check(false, "sql.Db query kind"),
+    }
+    let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec,
+        "CREATE TEMPORARY TABLE bloody_tmp (id BIGINT)", [], 0u64)?
+    let ins_out: sql.BatchOut = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec,
+        "INSERT INTO bloody_tmp (id) VALUES (?)", [sql.int(9i64)], 0u64)?
+    match move ins_out {
+        sql.BatchOut.Exec { changes } => check(changes == 1i64, "sql.Db exec insert"),
+        sql.BatchOut.Rows { .. } => check(false, "sql.Db exec kind"),
+    }
+    let out2: sql.BatchOut = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query,
+        "SELECT id FROM bloody_tmp", [], 0u64)?
+    match move out2 {
+        sql.BatchOut.Rows { rows } => {
+            check(rows.items[0].vals[0] == sql.int(9i64), "sql.Db select back")
+        },
+        sql.BatchOut.Exec { .. } => check(false, "sql.Db select kind"),
+    }
+}
+
+pub fn main() -> u8 fails { bloody_mysql.Error, sql.Error } {
+    provide { std.sys.Host, tls.Unaudited } { run()? }
+}
+
+priv fn run() -> u8
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio, tls.Tls }
+    fails { bloody_mysql.Error, sql.Error }
+{
+    let url: str = std.sys.Env.var("BLOODY_MYSQL_URL")
+            ?? "mysql://root@127.0.0.1:3306/test?ssl-mode=disable"
+        let cfg: bloody_mysql.Config = bloody_mysql.Config.from_url(url)?
+        let conn: bloody_mysql.Conn = bloody_mysql.connect(cfg)?
+        defer conn.close()
+        std.sys.Stdio.eprintln(
+            "server=${conn.server_info()} version=${conn.server_version()} tls=${conn.is_tls()}")
+        conn.ping()?
+        check(true, "ping")
+        let one: bloody_mysql.QueryResult = conn.query("SELECT 1 AS one, 'x' AS s")?
+        check(one.rows[0].vals[0] == bloody_mysql.Value.Int(1i64), "text query int")
+        check(one.rows[0].vals[1] == bloody_mysql.Value.Text("x"), "text query str")
+
+        let _ = conn.query("DROP TABLE IF EXISTS bloody_items")?
+        let _ = conn.query(
+            "CREATE TABLE bloody_items (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(64), price DECIMAL(10,2), data BLOB, created DATETIME(6))")?
+        let ins: bloody_mysql.QueryResult = conn.execute_query(
+            "INSERT INTO bloody_items (name, price, data, created) VALUES (?, ?, ?, ?)",
+            [bloody_mysql.text("alice"), bloody_mysql.decimal("12.3400"),
+             bloody_mysql.bytes(b"\x00\x01\x02"),
+             bloody_mysql.Value.DateTime(bloody_mysql.DateTime {
+                 year: 2027u16, month: 1u8, day: 1u8, hour: 8u8, minute: 30u8,
+                 second: 0u8, micros: 123456u32,
+             })])?
+        check(ins.affected_rows == 1u64, "prepared insert affected")
+        check(ins.insert_id == 1u64, "insert id")
+        let sel: bloody_mysql.QueryResult = conn.execute_query(
+            "SELECT id, name, price, data, created FROM bloody_items WHERE id = ?",
+            [bloody_mysql.int(1i64)])?
+        check(sel.num_rows() == 1u64, "prepared select rows")
+        check(sel.rows[0].vals[1] == bloody_mysql.Value.Text("alice"), "binary row text")
+        check(sel.rows[0].vals[2] == bloody_mysql.Value.Decimal("12.34"),
+            "binary row decimal")
+        check(sel.rows[0].vals[4].to_text() == "2027-01-01 08:30:00.123456",
+            "binary row datetime")
+
+        // Transaction + savepoint + rollback.
+        conn.begin_transaction(0u64, "")?
+        let _ = conn.execute_query(
+            "INSERT INTO bloody_items (name) VALUES (?)", [bloody_mysql.text("bob")])?
+        conn.savepoint("sp1")?
+        let _ = conn.execute_query(
+            "INSERT INTO bloody_items (name) VALUES (?)", [bloody_mysql.text("carol")])?
+        conn.rollback_to_savepoint("sp1")?
+        conn.commit()?
+        let cnt: bloody_mysql.QueryResult = conn.query("SELECT COUNT(*) AS c FROM bloody_items")?
+        check(cnt.rows[0].vals[0] == bloody_mysql.Value.Int(2i64), "tx savepoint count")
+
+        // Multi-result.
+        let first: bloody_mysql.QueryResult = conn.multi_query("SELECT 1 AS a; SELECT 2 AS b")?
+        check(first.rows[0].vals[0] == bloody_mysql.Value.Int(1i64), "multi first")
+        check(conn.more_results(), "multi more")
+        let second: Option<bloody_mysql.QueryResult> = conn.next_result()
+        check(second.is_some(), "multi second exists")
+        if second is .Some(r) {
+            check(r.rows[0].vals[0] == bloody_mysql.Value.Int(2i64), "multi second value")
+        }
+
+        // Error mapping.
+        let dup: Result<bloody_mysql.QueryResult, bloody_mysql.Error> = try {
+            .Ok(conn.execute_query(
+                "INSERT INTO bloody_items (id, name) VALUES (?, ?)",
+                [bloody_mysql.int(1i64), bloody_mysql.text("dup")])?)
+        } catch { err => .Err(err) }
+        match move dup {
+            .Ok(_) => check(false, "duplicate should fail"),
+            .Err(e) => {
+                check(e.errno() == 1062u16, "duplicate errno 1062")
+                check(e.sqlstate() == "23000", "duplicate sqlstate")
+            },
+        }
+        conn.ping()?
+        check(true, "conn usable after server error")
+        let _ = conn.query("DROP TABLE bloody_items")?
+
+        // Pool.
+        run_pool(cfg)?
+        check(true, "pool")
+
+        provide { bloody_mysql.Open(cfg) } { run_adapter()? }
+    std.sys.Stdio.eprintln("ALL PASS")
+    0u8
+}

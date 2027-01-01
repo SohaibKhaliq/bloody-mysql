@@ -1,0 +1,108 @@
+/// Simple bounded connection pool (single-owner; checkout is exclusive).
+///
+/// This is deliberately small: connections are created lazily up to
+/// `max_size`, idle connections are reused LIFO after a ping health check,
+/// and unhealthy or in-transaction connections are discarded on release.
+/// For concurrent use across tasks, give each task its own pool or use the
+/// `sql.Db` adapter layer; a shared semaphore pool is planned.
+namespace bloody_mysql
+
+/// Pool configuration.
+pub struct PoolConfig {
+    pub config: Config,
+    pub max_size: u64 = 10u64,
+}
+
+/// Pool counters snapshot.
+@derive(Copy, Eq, Show)
+pub struct PoolStats {
+    pub idle: u64 = 0u64,
+    pub created: u64 = 0u64,
+    pub max_size: u64 = 0u64,
+}
+
+/// Bounded pool of `Conn`s. Linear: close with `Pool.close`.
+pub linear struct Pool {
+    priv config: Config,
+    priv max_size: u64,
+    priv idle: Vec<Conn>,
+    priv created: u64,
+    priv checked_out: u64,
+}
+
+/// Open a pool (no connections are dialed until first `acquire`).
+pub fn Pool.open(config: PoolConfig) -> Pool fails { Error } {
+    validate_config(config.config)?
+    if config.max_size == 0u64 {
+        fail Error.Config("pool max_size must be at least 1")
+    }
+    Pool {
+        config: config.config.clone(),
+        max_size: config.max_size,
+        idle: [],
+        created: 0u64,
+        checked_out: 0u64,
+    }
+}
+
+/// Check out a connection, dialing a new one when below `max_size`.
+/// Fails with `Error.PoolExhausted` when every connection is checked out.
+pub fn Pool.acquire(
+    mut p: Pool,
+) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    while !p.idle.is_empty() {
+        let conn: Conn = p.idle.pop() ?? break
+        p.checked_out += 1u64
+        let healthy: bool = try { conn.ping()?; true } catch { Error.Config { .. } | Error.Io { .. } | Error.Protocol { .. } | Error.Auth { .. } | Error.Tls { .. } | Error.Server { .. } | Error.Closed | Error.Unsupported { .. } | Error.Timeout { .. } | Error.PoolExhausted => false }
+        // ping needs mut; conn is a local so dot-call mut is automatic.
+        if healthy && !conn.is_closed() {
+            return move conn
+        }
+        p.checked_out -= 1u64
+        conn.close()
+    }
+    if p.checked_out >= p.max_size {
+        fail Error.PoolExhausted
+    }
+    let conn: Conn = connect(p.config)?
+    p.created += 1u64
+    p.checked_out += 1u64
+    move conn
+}
+
+/// Return a connection to the pool. Closed or in-transaction connections
+/// are discarded instead of reused.
+pub fn Pool.release(
+    mut p: Pool,
+    move conn: Conn,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if p.checked_out > 0u64 { p.checked_out -= 1u64 }
+    if conn.is_closed() || conn.in_transaction() || p.idle.len() >= p.max_size {
+        conn.close()
+        return
+    }
+    p.idle.push(move conn)
+}
+
+/// Discard a checked-out connection without returning it to the pool.
+pub fn Pool.discard(
+    mut p: Pool,
+    move conn: Conn,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if p.checked_out > 0u64 { p.checked_out -= 1u64 }
+    conn.close()
+}
+
+/// Pool counters.
+pub fn Pool.stats(p: Pool) -> PoolStats {
+    PoolStats { idle: p.idle.len(), created: p.created, max_size: p.max_size }
+}
+
+/// Close every idle connection. Checked-out connections remain the
+/// caller's responsibility.
+pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Pool { idle, .. } = move p
+    for conn in move idle {
+        conn.close()
+    }
+}

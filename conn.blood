@@ -1,0 +1,1679 @@
+/// Buffered MySQL / MariaDB connection: handshake + auth, text and binary
+/// (prepared-statement) protocols, multi-results, transactions.
+///
+/// Results are buffered in memory (like mysqli's default `MYSQLI_STORE_RESULT`);
+/// unbuffered streaming (`MYSQLI_USE_RESULT`) is planned. Any I/O, protocol,
+/// or timeout failure marks the connection closed so a desynchronised socket
+/// is never reused; server ERR packets keep the connection usable.
+namespace bloody_mysql
+
+/// One result row in column order.
+@derive(Eq, Show)
+pub struct Row {
+    pub vals: Vec<Value>,
+}
+
+/// Value at column index `i`, or `None` out of range.
+pub fn Row.get(r: Row, i: u64) -> Option<Value> { r.vals.get_cloned(i) }
+
+/// Value of the first column named `name`, or `None`.
+pub fn Row.get_named(r: Row, columns: [Column], name: str) -> Option<Value> {
+    for i in 0u64..columns.len() {
+        if columns[i].name == name {
+            return r.vals.get_cloned(i)
+        }
+    }
+    Option.None
+}
+
+/// One buffered result set (or OK result) — PHP `mysqli_result` plus the
+/// connection-level counters mysqli exposes after a query.
+@derive(Eq, Show)
+pub struct QueryResult {
+    pub columns: Vec<Column> = [],
+    pub rows: Vec<Row> = [],
+    pub affected_rows: u64 = 0u64,
+    pub insert_id: u64 = 0u64,
+    pub warning_count: u16 = 0u16,
+    pub status_flags: u16 = 0u16,
+    pub info: str = "",
+    /// True when the statement produced a result set (even with 0 rows).
+    pub is_result_set: bool = false,
+}
+
+/// Number of buffered rows (PHP `mysqli_result::$num_rows`).
+pub fn QueryResult.num_rows(r: QueryResult) -> u64 { r.rows.len() }
+
+/// Number of columns (PHP `mysqli_result::$field_count`).
+pub fn QueryResult.field_count(r: QueryResult) -> u64 { r.columns.len() }
+
+/// Rows as name/value pairs in column order (PHP `fetch_assoc` for all rows).
+pub fn QueryResult.fetch_assoc(r: QueryResult) -> Vec<Vec<(str, Value)>> {
+    let out: Vec<Vec<(str, Value)>> = []
+    for i in 0u64..r.rows.len() {
+        let pairs: Vec<(str, Value)> = []
+        for j in 0u64..r.columns.len() {
+            let v: Value = r.rows[i].vals.get_cloned(j) ?? Value.Null
+            pairs.push((r.columns[j].name.clone(), v))
+        }
+        out.push(move pairs)
+    }
+    out
+}
+
+/// First column named `name`, or `None` (PHP `fetch_field_direct` by name).
+pub fn QueryResult.column(r: QueryResult, name: str) -> Option<Column> {
+    for i in 0u64..r.columns.len() {
+        if r.columns[i].name == name {
+            return Option.Some(r.columns[i].clone())
+        }
+    }
+    Option.None
+}
+
+/// A server-side prepared statement handle (PHP `mysqli_stmt`).
+/// Execute/close/reset it through the owning `Conn`.
+@derive(Eq, Show)
+pub struct Stmt {
+    pub id: u32 = 0u32,
+    pub param_count: u16 = 0u16,
+    pub columns: Vec<Column> = [],
+    pub sql: str = "",
+}
+
+/// Character-set details (PHP `mysqli::get_charset` object, simplified).
+@derive(Eq, Show)
+pub struct CharsetInfo {
+    pub charset: str = "",
+    pub collation: str = "",
+    pub id: u16 = 0u16,
+}
+
+/// One row of `SHOW WARNINGS` (PHP `mysqli_warning`).
+@derive(Eq, Show)
+pub struct Warning {
+    pub level: str = "",
+    pub code: u16 = 0u16,
+    pub message: str = "",
+}
+
+// Transaction flags (PHP MYSQLI_TRANS_START_*).
+pub const TRANS_START_READ_ONLY: u64 = 1u64
+pub const TRANS_START_READ_WRITE: u64 = 2u64
+pub const TRANS_START_WITH_CONSISTENT_SNAPSHOT: u64 = 4u64
+
+/// A live MySQL / MariaDB connection. Linear: close it with `Conn.close`.
+pub linear struct Conn {
+    priv transport: Transport,
+    priv rx: std.bytes.Bytes,
+    priv rx_pos: u64,
+    priv host: str,
+    priv port: u16,
+    priv user: str,
+    priv database: str,
+    priv charset: str,
+    priv collation: str,
+    priv read_timeout_ms: u64,
+    priv write_timeout_ms: u64,
+    priv max_packet_bytes: u64,
+    priv allow_local_infile: bool,
+    priv caps: u32,
+    priv server_version_str: str,
+    priv connection_id: u32,
+    priv status_flags: u16,
+    priv affected_rows_val: i64,
+    priv insert_id_val: u64,
+    priv warning_count_val: u16,
+    priv field_count_val: u64,
+    priv errno_val: u16,
+    priv error_val: str,
+    priv sqlstate_val: str,
+    priv info_val: str,
+    priv autocommit_val: bool,
+    priv closed: bool,
+    priv pending: Vec<QueryResult>,
+    priv expect_seq: u8,
+}
+
+/// Fail-closed `TlsRoots` layer for `connect_with_roots`, where explicit
+/// roots are always supplied so system roots are never consulted.
+priv layer UnusedTlsRoots: std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Denied, "explicit TrustStore configured")
+    }
+}
+
+/// Connect using system TLS trust roots when TLS is negotiated.
+pub fn connect(
+    config: Config,
+) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    connect_inner(config, Option.None, true)?
+}
+
+/// Connect with an explicit TLS trust store (no `std.sys.TlsRoots` needed).
+pub fn connect_with_roots(
+    config: Config,
+    move roots: tls.TrustStore,
+) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    provide { UnusedTlsRoots } { connect_inner(config, Option.Some(move roots), false)? }
+}
+
+/// Connect from a `mysql://` URL (see `Config.from_url`).
+pub fn connect_url(
+    url: str,
+) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    connect(Config.from_url(url)?)?
+}
+
+priv fn client_caps(config: Config, server_caps: u32, use_tls: bool) -> u32 {
+    let caps: u32 = CLIENT_LONG_PASSWORD | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41
+        | CLIENT_TRANSACTIONS | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH
+        | CLIENT_CONNECT_ATTRS | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+        | CLIENT_MULTI_RESULTS | CLIENT_PS_MULTI_RESULTS
+    if config.found_rows { caps = caps | CLIENT_FOUND_ROWS }
+    if config.multi_statements { caps = caps | CLIENT_MULTI_STATEMENTS }
+    if config.allow_local_infile { caps = caps | CLIENT_LOCAL_FILES }
+    if !config.database.is_empty() { caps = caps | CLIENT_CONNECT_WITH_DB }
+    if use_tls { caps = caps | CLIENT_SSL }
+    // Never advertise optional features the server did not offer.
+    let optional: u32 = CLIENT_FOUND_ROWS | CLIENT_LOCAL_FILES | CLIENT_MULTI_STATEMENTS
+        | CLIENT_MULTI_RESULTS | CLIENT_PS_MULTI_RESULTS | CLIENT_CONNECT_ATTRS
+        | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA | CLIENT_SSL
+    caps & (~optional | server_caps)
+}
+
+priv fn connect_inner(
+    config: Config,
+    move roots: Option<tls.TrustStore>,
+    use_system_roots: bool,
+) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    validate_config(config)?
+    if config.ssl_mode is .VerifyFull && is_ip_literal(config.host) {
+        fail Error.Tls("ssl_mode VerifyFull requires a DNS hostname, not an IP literal")
+    }
+    let deadline_ns: u64 = deadline_from_ms(config.connect_timeout_ms)
+    let transport: Transport = dial_plain(config.host, config.port, deadline_ns)?
+    let conn: Conn = Conn {
+        transport: move transport,
+        rx: std.bytes.Bytes.new(),
+        rx_pos: 0u64,
+        host: config.host.clone(),
+        port: config.port,
+        user: config.user.clone(),
+        database: config.database.clone(),
+        charset: config.charset.clone(),
+        collation: config.collation.clone(),
+        read_timeout_ms: config.read_timeout_ms,
+        write_timeout_ms: config.write_timeout_ms,
+        max_packet_bytes: config.max_packet_bytes,
+        allow_local_infile: config.allow_local_infile,
+        caps: 0u32,
+        server_version_str: "",
+        connection_id: 0u32,
+        status_flags: 0u16,
+        affected_rows_val: 0i64,
+        insert_id_val: 0u64,
+        warning_count_val: 0u16,
+        field_count_val: 0u64,
+        errno_val: 0u16,
+        error_val: "",
+        sqlstate_val: "00000",
+        info_val: "",
+        autocommit_val: true,
+        closed: false,
+        pending: [],
+        expect_seq: 0u8,
+    }
+    handshake_and_auth(move conn, config, move roots, use_system_roots, deadline_ns)?
+}
+
+priv fn is_ip_literal(host: str) -> bool {
+    let v4: bool = try { std.sys.Ipv4Addr.parse(host)?; true } catch { std.Malformed { .. } => false }
+    if v4 { return true }
+    try { std.sys.Ipv6Addr.parse(host)?; true } catch { std.Malformed { .. } => false }
+}
+
+priv fn handshake_and_auth(
+    move c: Conn,
+    config: Config,
+    move roots: Option<tls.TrustStore>,
+    use_system_roots: bool,
+    deadline_ns: u64,
+) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let res: Result<(), Error> = try {
+        handshake_inner(mut c, config, move roots, use_system_roots, deadline_ns)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    match move res {
+        .Ok(()) => c,
+        .Err(e) => {
+            let Conn { transport: t, .. } = move c
+            transport_close(move t)
+            fail e
+        },
+    }
+}
+
+priv fn handshake_inner(
+    mut c: Conn,
+    config: Config,
+    move roots: Option<tls.TrustStore>,
+    use_system_roots: bool,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    c.expect_seq = 0u8
+    let hs_payload: Vec<u8> = read_packet(mut c, deadline_ns)?
+    let hs: Handshake = parse_handshake(move hs_payload)?
+    c.server_version_str = hs.server_version.clone()
+    c.connection_id = hs.connection_id
+    c.status_flags = hs.status_flags
+    if hs.capability_flags & CLIENT_PROTOCOL_41 == 0u32
+        || hs.capability_flags & CLIENT_SECURE_CONNECTION == 0u32
+        || hs.capability_flags & CLIENT_PLUGIN_AUTH == 0u32 {
+        fail Error.Unsupported("server does not offer protocol 4.1 plugin auth")
+    }
+    let server_has_ssl: bool = hs.capability_flags & CLIENT_SSL != 0u32
+    let want_tls: bool = match config.ssl_mode {
+        .Disable => false,
+        .Prefer => server_has_ssl,
+        .Require => {
+            if !server_has_ssl {
+                fail Error.Tls("ssl_mode Require but server does not offer TLS")
+            }
+            true
+        },
+        .VerifyFull => {
+            if !server_has_ssl {
+                fail Error.Tls("ssl_mode VerifyFull but server does not offer TLS")
+            }
+            true
+        },
+    }
+    let caps: u32 = client_caps(config, hs.capability_flags, want_tls)
+    c.caps = caps
+    let collation_id: u16 = charset_id(config.charset, config.collation)?
+    let hs_charset: u8 = if collation_id <= 255u16 { collation_id.to_u8() } else { 255u8 }
+    let plugin: str = if hs.auth_plugin_name.is_empty() {
+        "mysql_native_password"
+    } else {
+        hs.auth_plugin_name.clone()
+    }
+    let auth_resp: Vec<u8> = auth_response(
+        plugin, config.password, hs.auth_data.view_of(), want_tls, config.allow_clear_password)?
+    if want_tls {
+        // SSL request: fixed 32-byte handshake-response prefix, then upgrade.
+        let ssl_req = std.bytes.Bytes.with_capacity(32u64)
+        push_handshake_prefix(mut ssl_req, caps, config.max_packet_bytes, hs_charset)
+        send_packet(mut c, ssl_req.view_of(), 1u8, deadline_ns)?
+        let trust: tls.TrustStore = match move roots {
+            Option.Some(r) => r,
+            Option.None => {
+                if !use_system_roots {
+                    fail Error.Tls("no trust store available for TLS upgrade")
+                }
+                try { tls.TrustStore.system()? } catch {
+                    err => fail Error.Tls("failed to load system trust roots: ${err}")
+                }
+            },
+        }
+        let cur: Transport = std.mem.replace(mut c.transport, .Closed)
+        let upgraded: Result<Transport, Error> = try {
+            .Ok(upgrade_tls(move cur, config.host, move trust, deadline_ns)?)
+        } catch { err => .Err(err) }
+        match move upgraded {
+            .Ok(t) => {
+                let old: Transport = std.mem.replace(mut c.transport, move t)
+                transport_close(move old)
+            },
+            .Err(e) => {
+                // upgrade_tls consumed and closed the plain stream;
+                // c.transport already holds the Closed placeholder.
+                c.closed = true
+                fail e
+            },
+        }
+    }
+    let resp = std.bytes.Bytes.with_capacity(128u64)
+    push_handshake_prefix(mut resp, caps, config.max_packet_bytes, hs_charset)
+    resp.push_str(config.user)
+    resp.push_byte(0u8)
+    if caps & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0u32 {
+        push_lenenc_str(mut resp, auth_resp.view_of())
+    } else {
+        resp.push_byte(auth_resp.len().to_u8())
+        resp.push_bytes(auth_resp.view_of())
+    }
+    if caps & CLIENT_CONNECT_WITH_DB != 0u32 {
+        resp.push_str(config.database)
+        resp.push_byte(0u8)
+    }
+    resp.push_str(plugin)
+    resp.push_byte(0u8)
+    if caps & CLIENT_CONNECT_ATTRS != 0u32 {
+        let attrs = std.bytes.Bytes.new()
+        push_attr(mut attrs, "_client_name", "Bloody MySQL")
+        push_attr(mut attrs, "_client_version", "0.1.0")
+        push_attr(mut attrs, "_os", "Blood")
+        if !config.program_name.is_empty() {
+            push_attr(mut attrs, "program_name", config.program_name)
+        }
+        for i in 0u64..config.connect_attrs.len() {
+            push_attr(mut attrs, config.connect_attrs[i].name, config.connect_attrs[i].value)
+        }
+        push_lenenc_int(mut resp, attrs.len())
+        resp.push_bytes(attrs.view_of())
+    }
+    let resp_seq: u8 = if want_tls { 2u8 } else { 1u8 }
+    send_packet(mut c, resp.view_of(), resp_seq, deadline_ns)?
+    auth_loop(mut c, config, plugin, hs.auth_data.view_of(), want_tls, deadline_ns)?
+    // Exact collation when it did not fit the handshake byte.
+    if collation_id > 255u16 {
+        let sql: str = "SET NAMES ${config.charset} COLLATE ${config.collation}"
+        let _ = c.query(sql)?
+    }
+}
+
+priv fn push_handshake_prefix(
+    mut out: std.bytes.Bytes,
+    caps: u32,
+    max_packet: u64,
+    charset: u8,
+) {
+    out.push_u32_le(caps)
+    let mp: u64 = if max_packet > 0xffff_ffffu64 { 0xffff_ffffu64 } else { max_packet }
+    out.push_u32_le(mp.to_u32())
+    out.push_byte(charset)
+    for _i in 0u64..23u64 { out.push_byte(0u8) }
+}
+
+priv fn push_attr(mut out: std.bytes.Bytes, name: str, value: str) {
+    push_lenenc_str(mut out, std.bytes.of_str(name).view_of())
+    push_lenenc_str(mut out, std.bytes.of_str(value).view_of())
+}
+
+/// Compute the initial auth response for `plugin`.
+priv fn auth_response(
+    plugin: str,
+    password: str,
+    nonce: [u8],
+    secure: bool,
+    allow_clear: bool,
+) -> Vec<u8> fails { Error } {
+    let pw: Vec<u8> = std.bytes.of_str(password)
+    if plugin == "mysql_native_password" {
+        native_password_scramble(pw.view_of(), nonce)
+    } else if plugin == "caching_sha2_password" {
+        caching_sha2_scramble(pw.view_of(), nonce)
+    } else if plugin == "sha256_password" {
+        if pw.is_empty() {
+            []
+        } else if secure || allow_clear {
+            let out = std.bytes.Bytes.with_capacity(pw.len() + 1u64)
+            out.push_bytes(pw.view_of())
+            out.push_byte(0u8)
+            std.bytes.Bytes.into_vec(move out)
+        } else {
+            fail Error.Auth(
+                "sha256_password without TLS needs RSA public-key encryption (planned); use TLS or mysql_native_password/caching_sha2_password")
+        }
+    } else if plugin == "mysql_clear_password" {
+        if secure || allow_clear {
+            let out = std.bytes.Bytes.with_capacity(pw.len() + 1u64)
+            out.push_bytes(pw.view_of())
+            out.push_byte(0u8)
+            std.bytes.Bytes.into_vec(move out)
+        } else {
+            fail Error.Auth(
+                "mysql_clear_password refused over a non-TLS connection (set allow_clear_password to override)")
+        }
+    } else {
+        fail Error.Auth("unsupported authentication plugin: ${plugin}")
+    }
+}
+
+/// Read auth replies (OK / ERR / auth-switch / more-data) until success.
+priv fn auth_loop(
+    mut c: Conn,
+    config: Config,
+    plugin_in: str,
+    nonce_in: [u8],
+    secure: bool,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let plugin: str = plugin_in.clone()
+    let nonce: Vec<u8> = nonce_in.to_vec()
+    for _round in 0u64..8u64 {
+        let payload: Vec<u8> = read_packet(mut c, deadline_ns)?
+        if payload.is_empty() {
+            fail Error.Protocol("empty packet during authentication")
+        }
+        let head: u8 = payload[0]
+        if head == 0x00u8 {
+            let ok: OkPacket = parse_ok_packet(move payload)?
+            apply_ok(mut c, ok)
+            return
+        }
+        if head == 0xffu8 {
+            let srv: ServerError = parse_err_packet(move payload)?
+            record_server_error(mut c, srv)
+            fail Error.Server(srv)
+        }
+        if head == 0xfeu8 {
+            // Auth switch request: plugin name NUL, then plugin data.
+            let r: Reader = Reader.new(move payload)
+            r.skip(1u64)?
+            plugin = lossy_str(r.nul_bytes()?.view_of())
+            nonce = r.rest()
+            while nonce.len() > 0u64 && nonce[nonce.len() - 1u64] == 0u8 {
+                let _ = nonce.pop() ?? 0u8
+            }
+            let resp: Vec<u8> = auth_response(
+                plugin, config.password, nonce.view_of(), secure,
+                config.allow_clear_password)?
+            send_packet(mut c, resp.view_of(), c.expect_seq, deadline_ns)?
+            continue
+        }
+        if head == 0x01u8 {
+            // AuthMoreData.
+            if plugin == "caching_sha2_password" && payload.len() >= 2u64 {
+                if payload[1] == 3u8 {
+                    // Fast auth succeeded; OK packet follows.
+                    continue
+                }
+                if payload[1] == 4u8 {
+                    // Full authentication.
+                    if secure || config.allow_clear_password {
+                        let out = std.bytes.Bytes.with_capacity(config.password.len() + 1u64)
+                        out.push_str(config.password)
+                        out.push_byte(0u8)
+                        send_packet(mut c, out.view_of(), c.expect_seq, deadline_ns)?
+                        continue
+                    }
+                    fail Error.Auth(
+                        "caching_sha2_password full authentication requires TLS in this version (RSA public-key path planned); enable TLS or use mysql_native_password")
+                }
+            }
+            fail Error.Auth("unexpected AuthMoreData for plugin ${plugin}")
+        }
+        fail Error.Protocol("unexpected packet header ${head} during authentication")
+    }
+    fail Error.Auth("too many authentication rounds")
+}
+
+priv fn apply_ok(mut c: Conn, ok: OkPacket) {
+    c.affected_rows_val = if ok.affected_rows > 9223372036854775807u64 {
+        9223372036854775807i64
+    } else {
+        ok.affected_rows.to_i64()
+    }
+    c.insert_id_val = ok.insert_id
+    c.warning_count_val = ok.warning_count
+    c.status_flags = ok.status_flags
+    c.info_val = ok.info.clone()
+    c.errno_val = 0u16
+    c.error_val = ""
+    c.sqlstate_val = "00000"
+}
+
+priv fn record_server_error(mut c: Conn, srv: ServerError) {
+    c.errno_val = srv.code
+    c.error_val = srv.message.clone()
+    c.sqlstate_val = srv.sqlstate.clone()
+    c.affected_rows_val = -1i64
+}
+
+// ---- Packet I/O ----
+
+priv fn send_packet(
+    mut c: Conn,
+    payload: [u8],
+    seq: u8,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let (framed, next_seq): (Vec<u8>, u8) = frame_packet(payload, seq)
+    transport_write_all(mut c.transport, framed.view_of(), deadline_ns)?
+    c.expect_seq = next_seq
+}
+
+/// Send a command payload (sequence resets to 0) with the write timeout.
+priv fn send_command(
+    mut c: Conn,
+    payload: [u8],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if c.closed { fail Error.Closed }
+    let deadline_ns: u64 = deadline_from_ms(c.write_timeout_ms)
+    let res: Result<(), Error> = try {
+        send_packet(mut c, payload, 0u8, deadline_ns)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    if res is .Err(e) {
+        c.closed = true
+        fail e
+    }
+}
+
+/// Read one logical packet, verifying sequence numbers and joining
+/// `0xFFFFFF`-byte continuation packets.
+priv fn read_packet(
+    mut c: Conn,
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let payload = std.bytes.Bytes.new()
+    while true {
+        fill_rx(mut c, 4u64, deadline_ns)?
+        let header: [u8] = c.rx.view_of()[c.rx_pos..c.rx_pos + 4u64]
+        let len: u64 = header[0].to_u64() | (header[1].to_u64() << 8u64)
+            | (header[2].to_u64() << 16u64)
+        let seq: u8 = header[3]
+        if seq != c.expect_seq {
+            c.closed = true
+            fail Error.Protocol(
+                "packet sequence mismatch: expected ${c.expect_seq}, got ${seq}")
+        }
+        c.expect_seq = c.expect_seq.wrapping_add(1u8)
+        c.rx_pos += 4u64
+        if payload.len() + len > c.max_packet_bytes {
+            c.closed = true
+            fail Error.Protocol("packet exceeds max_packet_bytes (${c.max_packet_bytes})")
+        }
+        fill_rx(mut c, len, deadline_ns)?
+        if len > 0u64 {
+            payload.push_bytes(c.rx.view_of()[c.rx_pos..c.rx_pos + len])
+            c.rx_pos += len
+        }
+        compact_rx(mut c)
+        if len < MAX_PHYSICAL_PACKET { break }
+    }
+    std.bytes.Bytes.into_vec(move payload)
+}
+
+priv fn fill_rx(
+    mut c: Conn,
+    need: u64,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    while c.rx.len() - c.rx_pos < need {
+        let want: u64 = need - (c.rx.len() - c.rx_pos)
+        let chunk: u64 = if want < 8192u64 { 8192u64 } else { want }
+        let n: u64 = transport_read_some(mut c.transport, mut c.rx, chunk, deadline_ns)?
+        if n == 0u64 {
+            c.closed = true
+            fail Error.Io("server closed the connection")
+        }
+    }
+}
+
+priv fn compact_rx(mut c: Conn) {
+    if c.rx_pos == c.rx.len() {
+        c.rx.clear()
+        c.rx_pos = 0u64
+    } else if c.rx_pos >= 65536u64 {
+        let rest = std.bytes.Bytes.with_capacity(c.rx.len() - c.rx_pos)
+        rest.push_bytes(c.rx.view_of()[c.rx_pos..c.rx.len()])
+        c.rx = move rest
+        c.rx_pos = 0u64
+    }
+}
+
+priv fn read_packet_timed(
+    mut c: Conn,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(c.read_timeout_ms)
+    let res: Result<Vec<u8>, Error> = try {
+        .Ok(read_packet(mut c, deadline_ns)?)
+    } catch { err => .Err(err) }
+    match move res {
+        .Ok(p) => p,
+        .Err(e) => {
+            if !(e is .Server { .. }) { c.closed = true }
+            fail e
+        },
+    }
+}
+
+// ---- Result reading ----
+
+/// Read every pending result (following `SERVER_MORE_RESULTS_EXISTS`),
+/// returning them in order. `binary` selects binary-row decoding.
+priv fn read_all_results(
+    mut c: Conn,
+    binary: bool,
+) -> Vec<QueryResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let out: Vec<QueryResult> = []
+    while true {
+        let res: QueryResult = read_one_result(mut c, binary)?
+        let more: bool = res.status_flags & SERVER_MORE_RESULTS_EXISTS != 0u16
+        out.push(move res)
+        if !more { break }
+    }
+    out
+}
+
+priv fn read_one_result(
+    mut c: Conn,
+    binary: bool,
+) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let first: Vec<u8> = read_packet_timed(mut c)?
+    if first.is_empty() {
+        c.closed = true
+        fail Error.Protocol("empty result packet")
+    }
+    let head: u8 = first[0]
+    if head == 0xffu8 {
+        let srv: ServerError = parse_err_packet(move first)?
+        record_server_error(mut c, srv)
+        c.field_count_val = 0u64
+        fail Error.Server(srv)
+    }
+    if head == 0x00u8 {
+        let ok: OkPacket = parse_ok_packet(move first)?
+        apply_ok(mut c, ok)
+        c.field_count_val = 0u64
+        return QueryResult {
+            affected_rows: ok.affected_rows,
+            insert_id: ok.insert_id,
+            warning_count: ok.warning_count,
+            status_flags: ok.status_flags,
+            info: ok.info.clone(),
+            is_result_set: false,
+        }
+    }
+    if head == 0xfbu8 {
+        // LOAD DATA LOCAL INFILE request. This client never sends file
+        // contents (allow_local_infile only advertises the capability for
+        // servers that require it); answer with an empty file, then read
+        // the OK/ERR that follows.
+        let deadline_ns: u64 = deadline_from_ms(c.write_timeout_ms)
+        send_packet(mut c, [], c.expect_seq, deadline_ns)?
+        return read_one_result(mut c, binary)?
+    }
+    // Column count (length-encoded).
+    let r: Reader = Reader.new(move first)
+    let col_count: u64 = r.lenenc_int()? ?? 0u64
+    if col_count == 0u64 || col_count > 100000u64 {
+        c.closed = true
+        fail Error.Protocol("implausible column count ${col_count}")
+    }
+    let columns: Vec<Column> = []
+    for _i in 0u64..col_count {
+        let def: Vec<u8> = read_packet_timed(mut c)?
+        columns.push(parse_column_def(move def)?)
+    }
+    // EOF after column definitions (CLIENT_DEPRECATE_EOF is not advertised).
+    let eof_payload: Vec<u8> = read_packet_timed(mut c)?
+    if is_eof_packet(eof_payload.view_of()) {
+        let eof: EofPacket = parse_eof_packet(move eof_payload)?
+        c.status_flags = eof.status_flags
+        c.warning_count_val = eof.warning_count
+    } else if eof_payload.len() > 0u64 && eof_payload[0] == 0xffu8 {
+        let srv: ServerError = parse_err_packet(move eof_payload)?
+        record_server_error(mut c, srv)
+        fail Error.Server(srv)
+    } else {
+        c.closed = true
+        fail Error.Protocol("expected EOF after column definitions")
+    }
+    let rows: Vec<Row> = []
+    let status: u16 = c.status_flags
+    let warnings: u16 = c.warning_count_val
+    while true {
+        let payload: Vec<u8> = read_packet_timed(mut c)?
+        if payload.is_empty() {
+            c.closed = true
+            fail Error.Protocol("empty row packet")
+        }
+        if is_eof_packet(payload.view_of()) {
+            let eof: EofPacket = parse_eof_packet(move payload)?
+            status = eof.status_flags
+            warnings = eof.warning_count
+            break
+        }
+        if payload[0] == 0xffu8 {
+            let srv: ServerError = parse_err_packet(move payload)?
+            record_server_error(mut c, srv)
+            fail Error.Server(srv)
+        }
+        if payload[0] == 0xfeu8 && payload.len() >= 9u64 {
+            // OK-as-EOF (only if a server insists despite no DEPRECATE_EOF).
+            let ok: OkPacket = parse_ok_packet(move payload)?
+            status = ok.status_flags
+            warnings = ok.warning_count
+            break
+        }
+        let row: Row = if binary {
+            decode_binary_row(move payload, columns.view_of())?
+        } else {
+            decode_text_row(move payload, columns.view_of())?
+        }
+        rows.push(move row)
+    }
+    c.status_flags = status
+    c.warning_count_val = warnings
+    c.field_count_val = col_count
+    c.errno_val = 0u16
+    c.error_val = ""
+    c.sqlstate_val = "00000"
+    c.affected_rows_val = rows.len().to_i64()
+    QueryResult {
+        columns: move columns,
+        rows: move rows,
+        affected_rows: 0u64,
+        insert_id: c.insert_id_val,
+        warning_count: warnings,
+        status_flags: status,
+        info: "",
+        is_result_set: true,
+    }
+}
+
+priv fn decode_text_row(move payload: Vec<u8>, columns: [Column]) -> Row fails { Error } {
+    let r: Reader = Reader.new(move payload)
+    let vals: Vec<Value> = []
+    for i in 0u64..columns.len() {
+        let cell: Option<Vec<u8>> = r.lenenc_bytes()?
+        match move cell {
+            Option.None => vals.push(Value.Null),
+            Option.Some(data) => vals.push(decode_text_cell(data.view_of(), columns[i])?),
+        }
+    }
+    Row { vals }
+}
+
+priv fn decode_text_cell(data: [u8], col: Column) -> Value fails { Error } {
+    let t: u8 = col.column_type
+    if t == MYSQL_TYPE_TINY || t == MYSQL_TYPE_SHORT || t == MYSQL_TYPE_LONG
+        || t == MYSQL_TYPE_INT24 || t == MYSQL_TYPE_LONGLONG || t == MYSQL_TYPE_YEAR {
+        let s: str = lossy_str(data)
+        if col.is_unsigned() {
+            let v: u64 = try { std.num.parse_u64(s)? } catch {
+                _ => fail Error.Protocol("invalid unsigned integer cell: ${s}")
+            }
+            return Value.UInt(v)
+        }
+        let v: i64 = try { std.num.parse_i64(s)? } catch {
+            _ => fail Error.Protocol("invalid integer cell: ${s}")
+        }
+        return Value.Int(v)
+    }
+    if t == MYSQL_TYPE_FLOAT || t == MYSQL_TYPE_DOUBLE {
+        let s: str = lossy_str(data)
+        let v: f64 = try { std.num.parse_f64(s)? } catch {
+            _ => fail Error.Protocol("invalid float cell: ${s}")
+        }
+        return Value.Real(v)
+    }
+    if t == MYSQL_TYPE_DECIMAL || t == MYSQL_TYPE_NEWDECIMAL {
+        return Value.Decimal(lossy_str(data))
+    }
+    if t == MYSQL_TYPE_DATE || t == MYSQL_TYPE_NEWDATE {
+        return Value.Date(parse_date_text(lossy_str(data)))
+    }
+    if t == MYSQL_TYPE_DATETIME || t == MYSQL_TYPE_TIMESTAMP
+        || t == MYSQL_TYPE_DATETIME2 || t == MYSQL_TYPE_TIMESTAMP2 {
+        return Value.DateTime(parse_datetime_text(lossy_str(data)))
+    }
+    if t == MYSQL_TYPE_TIME || t == MYSQL_TYPE_TIME2 {
+        return Value.Time(parse_time_text(lossy_str(data)))
+    }
+    if t == MYSQL_TYPE_BIT {
+        let v: u64 = 0u64
+        for i in 0u64..data.len() {
+            v = (v << 8u64) | data[i].to_u64()
+        }
+        return Value.UInt(v)
+    }
+    if is_blob_type(t) || col.is_binary() {
+        return bytes(data)
+    }
+    Value.Text(lossy_str(data))
+}
+
+priv fn is_blob_type(t: u8) -> bool {
+    t == MYSQL_TYPE_TINY_BLOB || t == MYSQL_TYPE_MEDIUM_BLOB
+        || t == MYSQL_TYPE_LONG_BLOB || t == MYSQL_TYPE_BLOB
+        || t == MYSQL_TYPE_GEOMETRY
+}
+
+priv fn parse_date_text(s: str) -> Date {
+    let parts: Vec<str> = s.split("-")
+    if parts.len() != 3u64 { return Date { } }
+    Date {
+        year: parse_u64_lossy(parts[0]).to_u16(),
+        month: parse_u64_lossy(parts[1]).to_u8(),
+        day: parse_u64_lossy(parts[2]).to_u8(),
+    }
+}
+
+priv fn parse_datetime_text(s: str) -> DateTime {
+    let halves: Vec<str> = s.split(" ")
+    if halves.len() != 2u64 {
+        let d: Date = parse_date_text(s)
+        return DateTime { year: d.year, month: d.month, day: d.day }
+    }
+    let d: Date = parse_date_text(halves[0])
+    let t: Time = parse_time_text(halves[1])
+    DateTime {
+        year: d.year, month: d.month, day: d.day,
+        hour: t.hour, minute: t.minute, second: t.second, micros: t.micros,
+    }
+}
+
+priv fn parse_time_text(s: str) -> Time {
+    let neg: bool = s.starts_with("-")
+    let body: str = if neg { s[1u64..s.len()].clone() } else { s.clone() }
+    let dot: Vec<str> = body.split(".")
+    let main: str = dot[0].clone()
+    let micros: u32 = if dot.len() > 1u64 {
+        let frac: str = dot[1].clone()
+        let padded: str = frac
+        while padded.len() < 6u64 { padded.push("0") }
+        parse_u64_lossy(padded[0u64..6u64]).to_u32()
+    } else { 0u32 }
+    let parts: Vec<str> = main.split(":")
+    if parts.len() != 3u64 { return Time { negative: neg } }
+    let hours: u64 = parse_u64_lossy(parts[0])
+    Time {
+        negative: neg,
+        days: (hours / 24u64).to_u32(),
+        hour: (hours % 24u64).to_u8(),
+        minute: parse_u64_lossy(parts[1]).to_u8(),
+        second: parse_u64_lossy(parts[2]).to_u8(),
+        micros,
+    }
+}
+
+priv fn parse_u64_lossy(s: str) -> u64 {
+    try { std.num.parse_u64(s.trim())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+}
+
+priv fn decode_binary_row(move payload: Vec<u8>, columns: [Column]) -> Row fails { Error } {
+    let r: Reader = Reader.new(move payload)
+    let head: u8 = r.u8()?
+    if head != 0x00u8 {
+        fail Error.Protocol("binary row must start with 0x00, got ${head}")
+    }
+    let bitmap_len: u64 = (columns.len() + 7u64 + 2u64) / 8u64
+    let bitmap: Vec<u8> = r.take(bitmap_len)?
+    let vals: Vec<Value> = []
+    for i in 0u64..columns.len() {
+        let bit: u64 = i + 2u64
+        let is_null: bool = bitmap[bit / 8u64] & (1u8 << (bit % 8u64).to_u8()) != 0u8
+        if is_null {
+            vals.push(Value.Null)
+        } else {
+            vals.push(decode_binary_cell(mut r, columns[i])?)
+        }
+    }
+    Row { vals }
+}
+
+priv fn decode_binary_cell(mut r: Reader, col: Column) -> Value fails { Error } {
+    let t: u8 = col.column_type
+    if t == MYSQL_TYPE_TINY {
+        let b: u8 = r.u8()?
+        if col.is_unsigned() { return Value.UInt(b.to_u64()) }
+        return Value.Int(b.to_i8().to_i64())
+    }
+    if t == MYSQL_TYPE_SHORT || t == MYSQL_TYPE_YEAR {
+        let v: u16 = r.u16_le()?
+        if col.is_unsigned() || t == MYSQL_TYPE_YEAR { return Value.UInt(v.to_u64()) }
+        return Value.Int(v.to_i16().to_i64())
+    }
+    if t == MYSQL_TYPE_LONG || t == MYSQL_TYPE_INT24 {
+        let v: u32 = r.u32_le()?
+        if col.is_unsigned() { return Value.UInt(v.to_u64()) }
+        return Value.Int(v.to_i32().to_i64())
+    }
+    if t == MYSQL_TYPE_LONGLONG {
+        let v: u64 = r.u64_le()?
+        if col.is_unsigned() { return Value.UInt(v) }
+        return Value.Int(v.to_i64())
+    }
+    if t == MYSQL_TYPE_FLOAT {
+        let bits: u32 = r.u32_le()?
+        return Value.Real(std.f32.from_bits(bits).to_f64())
+    }
+    if t == MYSQL_TYPE_DOUBLE {
+        let bits: u64 = r.u64_le()?
+        return Value.Real(std.f64.from_bits(bits))
+    }
+    if t == MYSQL_TYPE_DATE || t == MYSQL_TYPE_NEWDATE {
+        let n: u64 = r.u8()?.to_u64()
+        if n == 0u64 { return Value.Date(Date { }) }
+        let data: Vec<u8> = r.take(n)?
+        return Value.Date(date_from_binary(data.view_of()))
+    }
+    if t == MYSQL_TYPE_DATETIME || t == MYSQL_TYPE_TIMESTAMP
+        || t == MYSQL_TYPE_DATETIME2 || t == MYSQL_TYPE_TIMESTAMP2 {
+        let n: u64 = r.u8()?.to_u64()
+        if n == 0u64 { return Value.DateTime(DateTime { }) }
+        let data: Vec<u8> = r.take(n)?
+        return Value.DateTime(datetime_from_binary(data.view_of()))
+    }
+    if t == MYSQL_TYPE_TIME || t == MYSQL_TYPE_TIME2 {
+        let n: u64 = r.u8()?.to_u64()
+        if n == 0u64 { return Value.Time(Time { }) }
+        let data: Vec<u8> = r.take(n)?
+        return Value.Time(time_from_binary(data.view_of()))
+    }
+    // Everything else is a length-encoded string in the binary protocol.
+    let data: Vec<u8> = r.lenenc_bytes()? ?? []
+    if t == MYSQL_TYPE_DECIMAL || t == MYSQL_TYPE_NEWDECIMAL {
+        return Value.Decimal(lossy_str(data.view_of()))
+    }
+    if t == MYSQL_TYPE_BIT {
+        let v: u64 = 0u64
+        for i in 0u64..data.len() {
+            v = (v << 8u64) | data[i].to_u64()
+        }
+        return Value.UInt(v)
+    }
+    if is_blob_type(t) || col.is_binary() {
+        return Value.Bytes(move data)
+    }
+    Value.Text(lossy_str(data.view_of()))
+}
+
+priv fn le_u16(data: [u8], at: u64) -> u16 {
+    if at + 1u64 >= data.len() { return 0u16 }
+    data[at].to_u16() | (data[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn le_u32(data: [u8], at: u64) -> u32 {
+    if at + 3u64 >= data.len() { return 0u32 }
+    data[at].to_u32() | (data[at + 1u64].to_u32() << 8u32)
+        | (data[at + 2u64].to_u32() << 16u32) | (data[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn date_from_binary(data: [u8]) -> Date {
+    Date {
+        year: le_u16(data, 0u64),
+        month: if data.len() > 2u64 { data[2] } else { 0u8 },
+        day: if data.len() > 3u64 { data[3] } else { 0u8 },
+    }
+}
+
+priv fn datetime_from_binary(data: [u8]) -> DateTime {
+    let d: Date = date_from_binary(data)
+    DateTime {
+        year: d.year, month: d.month, day: d.day,
+        hour: if data.len() > 4u64 { data[4] } else { 0u8 },
+        minute: if data.len() > 5u64 { data[5] } else { 0u8 },
+        second: if data.len() > 6u64 { data[6] } else { 0u8 },
+        micros: le_u32(data, 7u64),
+    }
+}
+
+priv fn time_from_binary(data: [u8]) -> Time {
+    Time {
+        negative: data.len() > 0u64 && data[0] != 0u8,
+        days: le_u32(data, 1u64),
+        hour: if data.len() > 5u64 { data[5] } else { 0u8 },
+        minute: if data.len() > 6u64 { data[6] } else { 0u8 },
+        second: if data.len() > 7u64 { data[7] } else { 0u8 },
+        micros: le_u32(data, 8u64),
+    }
+}
+
+// ---- Queries ----
+
+priv fn run_text_query(
+    mut c: Conn,
+    sql: str,
+) -> Vec<QueryResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let payload = std.bytes.Bytes.with_capacity(sql.len() + 1u64)
+    payload.push_byte(COM_QUERY)
+    payload.push_str(sql)
+    send_command(mut c, payload.view_of())?
+    read_all_results(mut c, false)?
+}
+
+/// Execute a text-protocol query and buffer the first result
+/// (PHP `mysqli::query`). Further results stay pending for `next_result`.
+pub fn Conn.query(
+    mut c: Conn,
+    sql: str,
+) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let results: Vec<QueryResult> = run_text_query(mut c, sql)?
+    stash_results(mut c, move results)?
+}
+
+/// Execute one or more `;`-separated statements (PHP `mysqli::multi_query`).
+/// Returns the first result; walk the rest with `more_results`/`next_result`.
+/// Requires `Config.multi_statements` (default true).
+pub fn Conn.multi_query(
+    mut c: Conn,
+    sql: str,
+) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if c.caps & CLIENT_MULTI_STATEMENTS == 0u32 {
+        fail Error.Unsupported(
+            "multi_query needs Config.multi_statements = true at connect time")
+    }
+    c.query(sql)?
+}
+
+/// Whether more buffered results are pending (PHP `mysqli::more_results`).
+pub fn Conn.more_results(c: Conn) -> bool { !c.pending.is_empty() }
+
+/// Take the next buffered result, or `None` (PHP `mysqli::next_result` +
+/// `store_result` combined, since results are buffered eagerly).
+pub fn Conn.next_result(mut c: Conn) -> Option<QueryResult> {
+    if c.pending.is_empty() { return Option.None }
+    let first: QueryResult = c.pending[0].clone()
+    let rest: Vec<QueryResult> = []
+    for i in 1u64..c.pending.len() {
+        rest.push(c.pending[i].clone())
+    }
+    c.pending = move rest
+    Option.Some(first)
+}
+
+priv fn stash_results(mut c: Conn, move results: Vec<QueryResult>) -> QueryResult fails { Error } {
+    if results.is_empty() {
+        fail Error.Protocol("server returned no result")
+    }
+    let first: QueryResult = results[0].clone()
+    let rest: Vec<QueryResult> = []
+    for i in 1u64..results.len() {
+        rest.push(results[i].clone())
+    }
+    c.pending = move rest
+    first
+}
+
+/// Execute a statement and return affected rows (convenience over `query`).
+pub fn Conn.exec(
+    mut c: Conn,
+    sql: str,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let res: QueryResult = c.query(sql)?
+    res.affected_rows
+}
+
+/// Execute with parameters via a prepared statement when `params` is
+/// non-empty, else as a text query (PHP `mysqli::execute_query`).
+pub fn Conn.execute_query(
+    mut c: Conn,
+    sql: str,
+    params: [Value],
+) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if params.len() == 0u64 {
+        return c.query(sql)?
+    }
+    let stmt: Stmt = c.prepare(sql)?
+    let res: Result<QueryResult, Error> = try {
+        .Ok(c.execute_stmt(stmt, params)?)
+    } catch { err => .Err(err) }
+    c.close_stmt(stmt)
+    match move res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
+// ---- Prepared statements ----
+
+/// Prepare a server-side statement (PHP `mysqli::prepare`).
+pub fn Conn.prepare(
+    mut c: Conn,
+    sql: str,
+) -> Stmt needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let payload = std.bytes.Bytes.with_capacity(sql.len() + 1u64)
+    payload.push_byte(COM_STMT_PREPARE)
+    payload.push_str(sql)
+    send_command(mut c, payload.view_of())?
+    let first: Vec<u8> = read_packet_timed(mut c)?
+    if first.is_empty() {
+        c.closed = true
+        fail Error.Protocol("empty prepare response")
+    }
+    if first[0] == 0xffu8 {
+        let srv: ServerError = parse_err_packet(move first)?
+        record_server_error(mut c, srv)
+        fail Error.Server(srv)
+    }
+    if first[0] != 0x00u8 {
+        c.closed = true
+        fail Error.Protocol("expected prepare OK, got header ${first[0]}")
+    }
+    let r: Reader = Reader.new(move first)
+    r.skip(1u64)?
+    let stmt_id: u32 = r.u32_le()?
+    let num_columns: u16 = r.u16_le()?
+    let num_params: u16 = r.u16_le()?
+    r.skip(1u64)?
+    let warnings: u16 = if r.remaining() >= 2u64 { r.u16_le()? } else { 0u16 }
+    c.warning_count_val = warnings
+    if num_params > 0u16 {
+        for _i in 0u64..num_params.to_u64() {
+            let _def: Vec<u8> = read_packet_timed(mut c)?
+        }
+        let eof_payload: Vec<u8> = read_packet_timed(mut c)?
+        if !is_eof_packet(eof_payload.view_of()) {
+            c.closed = true
+            fail Error.Protocol("expected EOF after parameter definitions")
+        }
+    }
+    let columns: Vec<Column> = []
+    if num_columns > 0u16 {
+        for _i in 0u64..num_columns.to_u64() {
+            let def: Vec<u8> = read_packet_timed(mut c)?
+            columns.push(parse_column_def(move def)?)
+        }
+        let eof_payload: Vec<u8> = read_packet_timed(mut c)?
+        if !is_eof_packet(eof_payload.view_of()) {
+            c.closed = true
+            fail Error.Protocol("expected EOF after statement column definitions")
+        }
+    }
+    c.errno_val = 0u16
+    c.error_val = ""
+    c.sqlstate_val = "00000"
+    Stmt { id: stmt_id, param_count: num_params, columns: move columns, sql: sql.clone() }
+}
+
+/// Execute a prepared statement with typed parameters
+/// (PHP `mysqli_stmt::bind_param` + `execute` + buffered `get_result`).
+pub fn Conn.execute_stmt(
+    mut c: Conn,
+    stmt: Stmt,
+    params: [Value],
+) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if params.len() != stmt.param_count.to_u64() {
+        fail Error.Config(
+            "statement expects ${stmt.param_count} parameters, got ${params.len()}")
+    }
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(COM_STMT_EXECUTE)
+    payload.push_u32_le(stmt.id)
+    payload.push_byte(0u8) // flags: no cursor
+    payload.push_u32_le(1u32) // iteration count
+    if params.len() > 0u64 {
+        // NULL bitmap, offset 0.
+        let bitmap_len: u64 = (params.len() + 7u64) / 8u64
+        let bitmap: Vec<u8> = Vec.filled<u8>(bitmap_len, 0u8)
+        for i in 0u64..params.len() {
+            if params[i].is_null() {
+                bitmap[i / 8u64] = bitmap[i / 8u64] | (1u8 << (i % 8u64).to_u8())
+            }
+        }
+        payload.push_bytes(bitmap.view_of())
+        payload.push_byte(1u8) // new-params-bound-flag
+        for i in 0u64..params.len() {
+            let (type_code, unsigned): (u8, bool) = param_type(params[i])
+            payload.push_byte(type_code)
+            payload.push_byte(if unsigned { 0x80u8 } else { 0u8 })
+        }
+        for i in 0u64..params.len() {
+            push_param_value(mut payload, params[i])
+        }
+    }
+    send_command(mut c, payload.view_of())?
+    let results: Vec<QueryResult> = read_all_results(mut c, true)?
+    stash_results(mut c, move results)?
+}
+
+priv fn param_type(v: Value) -> (u8, bool) {
+    match v {
+        Value.Null => (MYSQL_TYPE_NULL, false),
+        Value.Bool(_) => (MYSQL_TYPE_TINY, false),
+        Value.Int(_) => (MYSQL_TYPE_LONGLONG, false),
+        Value.UInt(_) => (MYSQL_TYPE_LONGLONG, true),
+        Value.Real(_) => (MYSQL_TYPE_DOUBLE, false),
+        Value.Text(_) => (MYSQL_TYPE_VAR_STRING, false),
+        Value.Bytes(_) => (MYSQL_TYPE_BLOB, false),
+        Value.Decimal(_) => (MYSQL_TYPE_NEWDECIMAL, false),
+        Value.Date(_) => (MYSQL_TYPE_DATE, false),
+        Value.DateTime(_) => (MYSQL_TYPE_DATETIME, false),
+        Value.Time(_) => (MYSQL_TYPE_TIME, false),
+    }
+}
+
+priv fn push_param_value(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        Value.Null => {},
+        Value.Bool(b) => out.push_byte(if b { 1u8 } else { 0u8 }),
+        Value.Int(i) => out.push_u64_le(i.to_u64()),
+        Value.UInt(u) => out.push_u64_le(u),
+        Value.Real(f) => out.push_u64_le(std.f64.to_bits(f)),
+        Value.Text(s) => push_lenenc_str(mut out, std.bytes.of_str(s).view_of()),
+        Value.Bytes(b) => push_lenenc_str(mut out, b.view_of()),
+        Value.Decimal(s) => push_lenenc_str(mut out, std.bytes.of_str(s).view_of()),
+        Value.Date(d) => {
+            out.push_byte(4u8)
+            out.push_u16_le(d.year)
+            out.push_byte(d.month)
+            out.push_byte(d.day)
+        },
+        Value.DateTime(dt) => {
+            if dt.micros > 0u32 {
+                out.push_byte(11u8)
+            } else {
+                out.push_byte(7u8)
+            }
+            out.push_u16_le(dt.year)
+            out.push_byte(dt.month)
+            out.push_byte(dt.day)
+            out.push_byte(dt.hour)
+            out.push_byte(dt.minute)
+            out.push_byte(dt.second)
+            if dt.micros > 0u32 { out.push_u32_le(dt.micros) }
+        },
+        Value.Time(t) => {
+            if t.micros > 0u32 {
+                out.push_byte(12u8)
+            } else {
+                out.push_byte(8u8)
+            }
+            out.push_byte(if t.negative { 1u8 } else { 0u8 })
+            out.push_u32_le(t.days)
+            out.push_byte(t.hour)
+            out.push_byte(t.minute)
+            out.push_byte(t.second)
+            if t.micros > 0u32 { out.push_u32_le(t.micros) }
+        },
+    }
+}
+
+/// Close a prepared statement (PHP `mysqli_stmt::close`). No response is
+/// expected; failures only mark the connection closed.
+pub fn Conn.close_stmt(
+    mut c: Conn,
+    stmt: Stmt,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if c.closed { return }
+    let payload = std.bytes.Bytes.with_capacity(5u64)
+    payload.push_byte(COM_STMT_CLOSE)
+    payload.push_u32_le(stmt.id)
+    send_command(mut c, payload.view_of()) ?? ()
+}
+
+/// Reset a prepared statement (PHP `mysqli_stmt::reset`).
+pub fn Conn.reset_stmt(
+    mut c: Conn,
+    stmt: Stmt,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let payload = std.bytes.Bytes.with_capacity(5u64)
+    payload.push_byte(COM_STMT_RESET)
+    payload.push_u32_le(stmt.id)
+    send_command(mut c, payload.view_of())?
+    let reply: Vec<u8> = read_packet_timed(mut c)?
+    expect_ok(mut c, move reply)?
+}
+
+priv fn expect_ok(mut c: Conn, move payload: Vec<u8>) fails { Error } {
+    if payload.is_empty() {
+        c.closed = true
+        fail Error.Protocol("empty response packet")
+    }
+    if payload[0] == 0xffu8 {
+        let srv: ServerError = parse_err_packet(move payload)?
+        record_server_error(mut c, srv)
+        fail Error.Server(srv)
+    }
+    if payload[0] != 0x00u8 && !is_eof_packet(payload.view_of()) {
+        c.closed = true
+        fail Error.Protocol("expected OK packet, got header ${payload[0]}")
+    }
+    if payload[0] == 0x00u8 {
+        let ok: OkPacket = parse_ok_packet(move payload)?
+        apply_ok(mut c, ok)
+    }
+}
+
+// ---- Session commands ----
+
+/// Ping the server (PHP `mysqli::ping`); reconnects are never implicit.
+pub fn Conn.ping(
+    mut c: Conn,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    send_command(mut c, [COM_PING])?
+    let reply: Vec<u8> = read_packet_timed(mut c)?
+    expect_ok(mut c, move reply)?
+}
+
+/// Select the default database (PHP `mysqli::select_db`).
+pub fn Conn.select_db(
+    mut c: Conn,
+    db: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let payload = std.bytes.Bytes.with_capacity(db.len() + 1u64)
+    payload.push_byte(COM_INIT_DB)
+    payload.push_str(db)
+    send_command(mut c, payload.view_of())?
+    let reply: Vec<u8> = read_packet_timed(mut c)?
+    expect_ok(mut c, move reply)?
+    c.database = db.clone()
+}
+
+/// Set the connection character set (PHP `mysqli::set_charset`).
+pub fn Conn.set_charset(
+    mut c: Conn,
+    charset: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    check_ident(charset, "charset")?
+    let _ = charset_id(charset, "")?
+    let sql: str = "SET NAMES ${charset}"
+    let _ = c.query(sql)?
+    c.charset = charset.clone()
+    c.collation = ""
+}
+
+/// Set charset + collation (PHP `SET NAMES ... COLLATE ...`).
+pub fn Conn.set_names(
+    mut c: Conn,
+    charset: str,
+    collation: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    check_ident(charset, "charset")?
+    check_ident(collation, "collation")?
+    let _ = charset_id(charset, collation)?
+    let sql: str = "SET NAMES ${charset} COLLATE ${collation}"
+    let _ = c.query(sql)?
+    c.charset = charset.clone()
+    c.collation = collation.clone()
+}
+
+priv fn check_ident(s: str, label: str) fails { Error } {
+    if s.is_empty() { fail Error.Config("${label} must not be empty") }
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '_'
+        if !ok { fail Error.Config("invalid ${label}: ${s}") }
+    }
+}
+
+/// Escape a string literal for this connection's charset
+/// (PHP `mysqli::real_escape_string`). Prefer prepared statements.
+/// Fails for charsets where backslash escaping is unsafe (GBK/Big5/SJIS).
+pub fn Conn.real_escape_string(c: Conn, s: str) -> str fails { Error } {
+    if c.charset == "gbk" || c.charset == "big5" || c.charset == "sjis" {
+        fail Error.Unsupported(
+            "real_escape_string is unsafe for charset ${c.charset}; use prepared statements")
+    }
+    escape_string(s)
+}
+
+/// Server statistics string (PHP `mysqli::stat`).
+pub fn Conn.stat(
+    mut c: Conn,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    send_command(mut c, [COM_STATISTICS])?
+    let reply: Vec<u8> = read_packet_timed(mut c)?
+    if reply.len() > 0u64 && reply[0] == 0xffu8 {
+        let srv: ServerError = parse_err_packet(move reply)?
+        record_server_error(mut c, srv)
+        fail Error.Server(srv)
+    }
+    lossy_str(reply.view_of())
+}
+
+/// Kill a server thread (PHP `mysqli::kill`).
+pub fn Conn.kill(
+    mut c: Conn,
+    process_id: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let payload = std.bytes.Bytes.with_capacity(5u64)
+    payload.push_byte(COM_PROCESS_KILL)
+    payload.push_u32_le(process_id)
+    send_command(mut c, payload.view_of())?
+    let reply: Vec<u8> = read_packet_timed(mut c)?
+    expect_ok(mut c, move reply)?
+}
+
+/// Refresh server caches/logs (PHP `mysqli::refresh`); `flags` is the
+/// `MYSQLI_REFRESH_*` bitmask byte.
+pub fn Conn.refresh(
+    mut c: Conn,
+    flags: u8,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    send_command(mut c, [COM_REFRESH, flags])?
+    let reply: Vec<u8> = read_packet_timed(mut c)?
+    expect_ok(mut c, move reply)?
+}
+
+/// Ask the server to dump debug info to its log (PHP `mysqli::dump_debug_info`).
+pub fn Conn.dump_debug_info(
+    mut c: Conn,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    send_command(mut c, [COM_DEBUG])?
+    let reply: Vec<u8> = read_packet_timed(mut c)?
+    expect_ok(mut c, move reply)?
+}
+
+/// Reset session state without reconnecting (COM_RESET_CONNECTION):
+/// rolls back any transaction, clears session variables and prepared
+/// statements server-side.
+pub fn Conn.reset_connection(
+    mut c: Conn,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    send_command(mut c, [COM_RESET_CONNECTION])?
+    let reply: Vec<u8> = read_packet_timed(mut c)?
+    expect_ok(mut c, move reply)?
+    c.pending = []
+    c.autocommit_val = true
+}
+
+/// Column definitions for a table (PHP `mysqli::field_list` via
+/// COM_FIELD_LIST; `wildcard` may be empty).
+pub fn Conn.field_list(
+    mut c: Conn,
+    table: str,
+    wildcard: str,
+) -> Vec<Column> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(COM_FIELD_LIST)
+    payload.push_str(table)
+    payload.push_byte(0u8)
+    payload.push_str(wildcard)
+    send_command(mut c, payload.view_of())?
+    let columns: Vec<Column> = []
+    while true {
+        let packet: Vec<u8> = read_packet_timed(mut c)?
+        if is_eof_packet(packet.view_of()) {
+            let eof: EofPacket = parse_eof_packet(move packet)?
+            c.status_flags = eof.status_flags
+            break
+        }
+        if packet.len() > 0u64 && packet[0] == 0xffu8 {
+            let srv: ServerError = parse_err_packet(move packet)?
+            record_server_error(mut c, srv)
+            fail Error.Server(srv)
+        }
+        columns.push(parse_column_def(move packet)?)
+    }
+    columns
+}
+
+/// Warnings from the last statement (PHP `mysqli::get_warnings`).
+pub fn Conn.get_warnings(
+    mut c: Conn,
+) -> Vec<Warning> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let res: QueryResult = c.query("SHOW WARNINGS")?
+    let out: Vec<Warning> = []
+    for i in 0u64..res.rows.len() {
+        let vals: Vec<Value> = res.rows[i].vals.clone()
+        let level_v: Value = vals.get_cloned(0u64) ?? Value.Null
+        let code_v: Value = vals.get_cloned(1u64) ?? Value.Null
+        let msg_v: Value = vals.get_cloned(2u64) ?? Value.Null
+        out.push(Warning {
+            level: level_v.to_text(),
+            code: (code_v.as_u64() ?? 0u64).to_u16(),
+            message: msg_v.to_text(),
+        })
+    }
+    out
+}
+
+// ---- Transactions ----
+
+/// Set autocommit mode (PHP `mysqli::autocommit`).
+pub fn Conn.autocommit(
+    mut c: Conn,
+    on: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let sql: str = if on { "SET autocommit = 1" } else { "SET autocommit = 0" }
+    let _ = c.query(sql)?
+    c.autocommit_val = on
+}
+
+/// Begin a transaction (PHP `mysqli::begin_transaction`).
+/// `flags` combines `TRANS_START_*`; `name` is an optional savepoint name
+/// created immediately after BEGIN (mysqli semantics).
+pub fn Conn.begin_transaction(
+    mut c: Conn,
+    flags: u64,
+    name: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let sql: str = "START TRANSACTION"
+    if flags & TRANS_START_WITH_CONSISTENT_SNAPSHOT != 0u64 {
+        sql.push(" WITH CONSISTENT SNAPSHOT")
+    }
+    if flags & TRANS_START_READ_ONLY != 0u64 {
+        sql.push(" READ ONLY")
+    } else if flags & TRANS_START_READ_WRITE != 0u64 {
+        sql.push(" READ WRITE")
+    }
+    let _ = c.query(sql)?
+    if !name.is_empty() {
+        c.savepoint(name)?
+    }
+}
+
+/// Commit (PHP `mysqli::commit`); optional savepoint `name` releases it
+/// after commit (mysqli semantics when flags/name are given).
+pub fn Conn.commit(
+    mut c: Conn,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let _ = c.query("COMMIT")?
+}
+
+/// Roll back (PHP `mysqli::rollback`).
+pub fn Conn.rollback(
+    mut c: Conn,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let _ = c.query("ROLLBACK")?
+}
+
+/// Create a savepoint (PHP `mysqli::savepoint`).
+pub fn Conn.savepoint(
+    mut c: Conn,
+    name: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    check_ident(name, "savepoint name")?
+    let sql: str = "SAVEPOINT ${quote_ident(name)}"
+    let _ = c.query(sql)?
+}
+
+/// Release a savepoint (PHP `mysqli::release_savepoint`).
+pub fn Conn.release_savepoint(
+    mut c: Conn,
+    name: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    check_ident(name, "savepoint name")?
+    let sql: str = "RELEASE SAVEPOINT ${quote_ident(name)}"
+    let _ = c.query(sql)?
+}
+
+/// Roll back to a savepoint.
+pub fn Conn.rollback_to_savepoint(
+    mut c: Conn,
+    name: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    check_ident(name, "savepoint name")?
+    let sql: str = "ROLLBACK TO SAVEPOINT ${quote_ident(name)}"
+    let _ = c.query(sql)?
+}
+
+/// Whether the server reports an open transaction.
+pub fn Conn.in_transaction(c: Conn) -> bool {
+    c.status_flags & SERVER_STATUS_IN_TRANS != 0u16
+}
+
+// ---- Accessors (mysqli properties) ----
+
+pub fn Conn.affected_rows(c: Conn) -> i64 { c.affected_rows_val }
+pub fn Conn.insert_id(c: Conn) -> u64 { c.insert_id_val }
+pub fn Conn.warning_count(c: Conn) -> u16 { c.warning_count_val }
+pub fn Conn.field_count(c: Conn) -> u64 { c.field_count_val }
+pub fn Conn.errno(c: Conn) -> u16 { c.errno_val }
+pub fn Conn.error(c: Conn) -> str { c.error_val.clone() }
+pub fn Conn.sqlstate(c: Conn) -> str { c.sqlstate_val.clone() }
+pub fn Conn.info(c: Conn) -> str { c.info_val.clone() }
+pub fn Conn.thread_id(c: Conn) -> u32 { c.connection_id }
+pub fn Conn.server_info(c: Conn) -> str { c.server_version_str.clone() }
+pub fn Conn.protocol_version(c: Conn) -> u64 { PROTOCOL_VERSION }
+pub fn Conn.host_info(c: Conn) -> str { "${c.host}:${c.port} via TCP/IP" }
+pub fn Conn.character_set_name(c: Conn) -> str { c.charset.clone() }
+pub fn Conn.is_closed(c: Conn) -> bool { c.closed }
+pub fn Conn.is_tls(c: Conn) -> bool { transport_is_tls(c.transport) }
+pub fn Conn.status_flags(c: Conn) -> u16 { c.status_flags }
+pub fn Conn.capability_flags(c: Conn) -> u32 { c.caps }
+pub fn Conn.autocommit_mode(c: Conn) -> bool { c.autocommit_val }
+
+/// Numeric server version (PHP `mysqli::$server_version`):
+/// `major*10000 + minor*100 + patch`, MariaDB `5.5.5-` prefix stripped.
+pub fn Conn.server_version(c: Conn) -> u64 { parse_server_version(c.server_version_str) }
+
+priv fn parse_server_version(v: str) -> u64 {
+    let s: str = if v.starts_with("5.5.5-") { v[6u64..v.len()].clone() } else { v.clone() }
+    let nums: Vec<u64> = []
+    let cur: str = ""
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= '0' && b <= '9' {
+            let one: [u8; 1] = [b]
+            cur.push(std.text.from_utf8_lossy(one[0..1]))
+        } else {
+            if !cur.is_empty() {
+                nums.push(parse_u64_lossy(cur))
+                cur = ""
+                if nums.len() == 3u64 { break }
+            }
+            if b != '.' && nums.len() >= 2u64 { break }
+        }
+    }
+    if !cur.is_empty() && nums.len() < 3u64 { nums.push(parse_u64_lossy(cur)) }
+    let major: u64 = nums.get_cloned(0u64) ?? 0u64
+    let minor: u64 = nums.get_cloned(1u64) ?? 0u64
+    let patch: u64 = nums.get_cloned(2u64) ?? 0u64
+    major * 10000u64 + minor * 100u64 + patch
+}
+
+/// Charset details for this connection (PHP `mysqli::get_charset`).
+pub fn Conn.get_charset(c: Conn) -> CharsetInfo {
+    CharsetInfo {
+        charset: c.charset.clone(),
+        collation: if c.collation.is_empty() {
+            default_collation(c.charset)
+        } else {
+            c.collation.clone()
+        },
+        id: charset_id(c.charset, c.collation) ?? 0u16,
+    }
+}
+
+/// Last server error as a one-element list (PHP `mysqli::$error_list`);
+/// empty when the last operation succeeded.
+pub fn Conn.error_list(c: Conn) -> Vec<ServerError> {
+    if c.errno_val == 0u16 { return [] }
+    [ServerError {
+        code: c.errno_val,
+        sqlstate: c.sqlstate_val.clone(),
+        message: c.error_val.clone(),
+    }]
+}
+
+/// Send COM_QUIT (best effort) and close the transport
+/// (PHP `mysqli::close`).
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Conn { transport, closed, .. } = move c
+    if !closed {
+        // Best-effort quit packet; ignore all failures.
+        let framed: (Vec<u8>, u8) = frame_packet([COM_QUIT], 0u8)
+        transport_write_all(mut transport, framed.0.view_of(),
+            deadline_from_ms(1000u64)) ?? ()
+    }
+    transport_close(move transport)
+}
