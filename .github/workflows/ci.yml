@@ -62,10 +62,13 @@ jobs:
           curl -fsSL https://blood-lang.org/install.sh -o /tmp/install.sh
           sh /tmp/install.sh --version 0.0.28
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Switch test user to mysql_native_password
+      - name: Warm the caching_sha2_password cache
+        # MySQL 8.4 disables mysql_native_password by default, and the
+        # driver fail-closes on a cold caching_sha2 cache over plain TCP.
+        # One client login (RSA full-auth) warms the server-side cache so
+        # the example exercises the fast path.
         run: |
-          mysql -h 127.0.0.1 -uroot -pci-root-password -e \
-            "ALTER USER 'bloody'@'%' IDENTIFIED WITH mysql_native_password BY 'ci-test-password'; FLUSH PRIVILEGES;"
+          mysql -h 127.0.0.1 -ubloody -pci-test-password --get-server-public-key -e "SELECT 1" bloody_test
       - name: Run live example against MySQL 8.4
         env:
           BLOODY_MYSQL_URL: mysql://bloody:ci-test-password@127.0.0.1:3306/bloody_test?ssl-mode=disable
